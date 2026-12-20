@@ -1,0 +1,17 @@
+langgraph==0.5.4
+langgraph-checkpoint==2.1.1
+langgraph-prebuilt==0.5.2
+langgraph-sdk==0.1.74
+langchain-core==0.3.70
+langsmith==0.4.8
+openai==1.97.0
+python-dotenv==1.1.1
+pydantic==2.11.7
+rdflib==7.1.4
+networkx==3.5
+numpy==2.3.1
+pandas==2.3.1
+fastapi==0.116.1
+uvicorn==0.35.0
+openpyxl==3.1.5
+ifcopenshell==0.8.4.post1

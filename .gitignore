@@ -1,0 +1,11 @@
+/*
+!/.gitignore
+!/backend/
+/backend/*
+!/backend/__init__.py
+!/backend/agents.py
+!/backend/config.py
+!/backend/external.py
+!/backend/semantic.py
+!/backend/app.py
+!/backend/requirements.txt
