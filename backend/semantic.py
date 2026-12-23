@@ -18,7 +18,7 @@ from pathlib import Path
 import networkx as nx
 from pyparsing import ParseResults
 from rdflib import BNode, Graph, Literal, Namespace, RDF, RDFS, URIRef, Variable, XSD
-from rdflib.paths import Path as RdfPath
+from rdflib.paths import Path as RdfPath, SequencePath
 from rdflib.plugins.sparql import CUSTOM_EVALS
 from rdflib.plugins.sparql.evaluate import evalBGP
 from rdflib.plugins.sparql.parser import parseQuery
@@ -484,17 +484,28 @@ class Index:
                  or any(s != c for s in g.subjects(RDFS.subClassOf, c)))
         }
         self.class_edges = defaultdict(set)
+        self.class_edge_counts = Counter()
+        schema_edge_ns = (
+            "http://www.w3.org/ns/shacl#",
+            "http://www.w3.org/2002/07/owl#",
+            "http://www.w3.org/2004/02/skos/core#",
+        )
         for s,p,o in sorted(g, key=lambda triple: tuple(map(str, triple))):
-            if not isinstance(o, Literal) and p != RDF.type:
+            if isinstance(o, Literal) or p == RDF.type:
+                continue
+            if isinstance(o, BNode) and o not in self.blank_labels:
+                self.blank_labels[o] = f"_:b{len(self.blank_labels)}"
+            if p == RDFS.subClassOf or str(p).startswith(schema_edge_ns):
+                continue
+            if not self.data_entities or s in self.data_entities or o in self.data_entities:
                 self.links.add_edge(s,o, triple=(s,p,o))
-                if isinstance(o, BNode) and o not in self.blank_labels:
-                    self.blank_labels[o] = f"_:b{len(self.blank_labels)}"
-                if s in self.data_entities and o in self.data_entities:
-                    for sc in self.node_types[s] - self.meta_types:
-                        for oc in self.node_types[o] - self.meta_types:
-                            edge = (sc, p, oc)
-                            self.class_edges[sc].add(edge)
-                            self.class_edges[oc].add(edge)
+            if s in self.data_entities and o in self.data_entities:
+                for sc in self.node_types[s] - self.meta_types:
+                    for oc in self.node_types[o] - self.meta_types:
+                        edge = (sc, p, oc)
+                        self.class_edges[sc].add(edge)
+                        self.class_edges[oc].add(edge)
+                        self.class_edge_counts[edge] += 1
 
     def vector(self, counts):
         weights = {w: self.idf[w] * (1+math.log(n)) for w,n in counts.items() if w in self.idf}
@@ -682,16 +693,17 @@ def diagnose_empty_query(building, sparql):
             return
         if node.name == "BGP":
             for s, p, o in node.triples:
-                if p == RDF.type and isinstance(o, URIRef):
+                is_type_path = isinstance(p, SequencePath) and bool(p.args) and p.args[0] == RDF.type
+                if (p == RDF.type or is_type_path) and isinstance(o, URIRef):
                     direct = idx.direct_counts.get(o, 0)
                     subs = idx.inst_subclasses.get(o, [])
-                    if direct == 0 and subs:
+                    if p == RDF.type and direct == 0 and subs:
                         total = sum(idx.direct_counts[c] for c in subs)
                         sample = ", ".join(idx.fmt(c) for c in subs[:4])
                         add(f"Class {idx.fmt(o)} has 0 direct rdf:type instances but {total} subclass instances "
                             f"({sample}); use rdf:type/rdfs:subClassOf* {idx.fmt(o)} instead of bare rdf:type.")
                     elif direct == 0 and not subs:
-                        add(f"Class {idx.fmt(o)} has 0 instances in this graph; choose an instantiated class from the retrieved graph context.")
+                        add(f"Class {idx.fmt(o)} has 0 instances in this graph; choose an instantiated class from the retrieved graph context or leave the subject untyped.")
                 elif isinstance(p, URIRef) and p != RDF.type:
                     if p not in idx.props:
                         add(f"Predicate {idx.fmt(p)} does not exist in this graph; check prefix IRIs and retrieved predicates.")
@@ -713,20 +725,28 @@ def diagnose_empty_query(building, sparql):
 def class_relations_tool(building, class_terms, limit=24):
     idx = index(building)
     by_name = {name: uri for uri, name in idx.names.items() if uri in idx.classes}
-    seeds = {by_name[t] for t in class_terms if t in by_name}
-    if not seeds:
-        return []
+    raw_seeds = {by_name[t] for t in class_terms if t in by_name}
+    seeds = set(raw_seeds)
+    for c in raw_seeds:
+        seeds.update(idx.inst_subclasses.get(c, ()))
     direct, neighbors = set(), set()
     for c in seeds:
         for e in idx.class_edges.get(c, ()):
             direct.add(e)
             neighbors.add(e[0])
             neighbors.add(e[2])
+    if not direct:
+        ranked = sorted(
+            idx.class_edge_counts.items(),
+            key=lambda kv: (-kv[1], not (str(kv[0][1]).startswith(str(BRICK)) or str(kv[0][1]).startswith(str(REF))), idx.line(kv[0])),
+        )
+        return [idx.line(e) for e, _ in ranked[:limit]]
     bridge = {e for c in neighbors - seeds for e in idx.class_edges.get(c, ())
               if e[0] in neighbors and e[2] in neighbors and e not in direct}
     def rank_edge(e):
         line = idx.line(e)
-        return (e not in direct, not (str(e[1]).startswith(str(BRICK)) or str(e[1]).startswith(str(REF))), line)
+        return (e not in direct, -idx.class_edge_counts.get(e, 0),
+                not (str(e[1]).startswith(str(BRICK)) or str(e[1]).startswith(str(REF))), line)
     return [idx.line(e) for e in sorted(direct | bridge, key=rank_edge)][:limit]
 
 
