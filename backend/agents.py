@@ -11,7 +11,8 @@ from rdflib import Literal as RDFLiteral, XSD
 from . import config as cfg
 from .config import Contract, Answer, generate
 from .semantic import (execute, flatten, local, schema, vg_rag_tool, path_based_rag_tool,
-                       class_relations_tool, diagnose_empty_query, diagnose_cartesian_query, projected_vars, graph, REF)
+                       class_relations_tool, diagnose_empty_query, diagnose_cartesian_query, projected_vars,
+                       property_catalog, graph, REF)
 from .external import anchors, analyse, digest, time_series_retrieval_tool, bim_info_retrieval_tool
 
 Mode = Literal["multi", "vg", "path"]
@@ -22,8 +23,13 @@ class Ask(Contract):
     question: str = Field(min_length=1, max_length=3000)
     building: Building = "TLVL"
     mode: Mode = "multi"
+    global_properties: bool = True
+    class_properties: bool = True
     model: str = ""
     history: list[dict[str, str]] = Field(default_factory=list, max_length=6)
+
+    def model_input(self):
+        return self.model_dump(exclude={"model", "global_properties", "class_properties"})
 
 
 class Plan(Contract):
@@ -165,7 +171,7 @@ def ground_plan(req, plan):
 def supervisor(s, usage):
     if "plan" not in s:
         req = s["req"]
-        plan = generate(s["model"], Plan, PLAN, req.model_dump(exclude={"model"}), usage)
+        plan = generate(s["model"], Plan, PLAN, req.model_input(), usage)
         if s["scope"] == "interactive":
             ground_plan(req,plan)
         if s["scope"] == "rdf":
@@ -256,6 +262,12 @@ def query(s, usage):
                 relations = class_relations_tool(req.building, seed_classes)
                 if relations:
                     context["class_relations"] = relations
+        if req.global_properties or req.class_properties:
+            catalog = property_catalog(req.building)
+            if req.global_properties:
+                context["global_properties"] = catalog["global_properties"]
+            if req.class_properties:
+                context["class_properties"] = catalog["class_properties"]
     trace = s["trace_data"]
     trace.update(context=context, tool_calls=list(context), attempt=s["attempts"])
     if native or s["scope"] == "ifc" and s["execution"] != "ifc":
@@ -275,7 +287,7 @@ def query(s, usage):
         if pb.get("note"):
             pb_view["note"] = pb["note"]
         llm_context["path_based_rag_tool"] = pb_view
-    payload = {**req.model_dump(exclude={"model"}), "plan":plan.model_dump(), "schema":schema(s["execution"], llm_context),
+    payload = {**req.model_input(), "plan":plan.model_dump(), "schema":schema(s["execution"], llm_context),
                "context":llm_context, "previous":s.get("sparql"), "feedback":s.get("retry")}
     if s["execution"] in ("ifc","union"):
         payload["instruction"] = "Query the local IFC RDF view directly. Return final answers with all requested fields."
