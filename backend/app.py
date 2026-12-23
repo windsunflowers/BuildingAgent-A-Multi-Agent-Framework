@@ -8,7 +8,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from . import config as cfg
 from .agents import Ask, ask
 from .external import IFC, XLSX
-from .semantic import graph, view_ready, preview
+from .semantic import graph, view_ready, preview, full_graph
 
 app = FastAPI(title="BuildingAgent", version="1.0")
 app.add_middleware(TrustedHostMiddleware,allowed_hosts=["localhost","127.0.0.1","testserver"])
@@ -19,6 +19,7 @@ def config():
     return {"model":cfg.CHAT,"models":list(cfg.MODEL_CHOICES),
             "configured":bool(cfg.KEY and cfg.CHAT),
             "llm_concurrency":cfg.CONCURRENCY,
+            "full_graph_buildings":[k for k in cfg.SOURCES if full_graph(k)],
             "buildings":cfg.SOURCES,
             "sources":{"ifc":IFC.is_file(),"timeseries":XLSX.is_file(),"view":view_ready()}}
 
