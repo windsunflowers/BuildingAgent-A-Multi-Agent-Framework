@@ -11,7 +11,7 @@ from rdflib import Literal as RDFLiteral, XSD
 from . import config as cfg
 from .config import Contract, Answer, generate
 from .semantic import (execute, flatten, local, schema, vg_rag_tool, path_based_rag_tool,
-                       class_relations_tool, diagnose_empty_query, projected_vars, graph, REF)
+                       class_relations_tool, diagnose_empty_query, diagnose_cartesian_query, projected_vars, graph, REF)
 from .external import anchors, analyse, digest, time_series_retrieval_tool, bim_info_retrieval_tool
 
 Mode = Literal["multi", "vg", "path"]
@@ -306,6 +306,8 @@ def query(s, usage):
                 s["retry"] = (f"Projected column(s) {', '.join(unbound)} are empty (unbound) in all {len(s['rows'])} rows. "
                               "Do not hide a missing intermediate hop or linked reference chain inside OPTIONAL; "
                               "verify the exact triple chain in the retrieved graph context.")
+            elif len(s["rows"]) > 10000 and (cart := diagnose_cartesian_query(s["execution"], q)):
+                s["retry"] = f"Query returned {len(s['rows'])} rows. {cart}"
             else:
                 s["retry"] = None
     except Exception as exc:

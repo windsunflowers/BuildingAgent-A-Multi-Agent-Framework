@@ -722,6 +722,55 @@ def diagnose_empty_query(building, sparql):
     return " ".join(hints[:4]) if hints else None
 
 
+def diagnose_cartesian_query(building, sparql):
+    """Detect disconnected variable groups (Cartesian product) across a query's BGPs."""
+    try:
+        parsed = _validate_sparql(building, sparql)
+        g = graph(building)
+        with PARSER_LOCK:
+            from rdflib.plugins.sparql.algebra import translateQuery
+            query = translateQuery(parsed, initNs=dict(g.namespaces()))
+    except Exception:
+        return None
+    adj = defaultdict(set)
+
+    def walk(node):
+        if not isinstance(node, CompValue):
+            return
+        if node.name == "BGP":
+            for s, p, o in node.triples:
+                vs = [str(x) for x in (s, p, o) if isinstance(x, Variable)]
+                for v in vs:
+                    adj[v].update(vs)
+        for child in node.values():
+            if isinstance(child, CompValue):
+                walk(child)
+
+    walk(query.algebra)
+    if len(adj) < 2:
+        return None
+    seen, comps = set(), []
+    for v in sorted(adj):
+        if v in seen:
+            continue
+        comp, stack = [], [v]
+        seen.add(v)
+        while stack:
+            cur = stack.pop()
+            comp.append("?" + cur)
+            for nxt in sorted(adj[cur]):
+                if nxt not in seen:
+                    seen.add(nxt)
+                    stack.append(nxt)
+        comps.append(sorted(comp))
+    if len(comps) > 1:
+        groups = " x ".join("{" + ", ".join(c) + "}" for c in comps[:4])
+        return (f"Query contains disconnected variable groups ({groups}), producing a large Cartesian product. "
+                "Join related variables with an observed predicate from the retrieved graph context, "
+                "or query a single unified class instead of unrelated unjoined classes.")
+    return None
+
+
 def class_relations_tool(building, class_terms, limit=24):
     idx = index(building)
     by_name = {name: uri for uri, name in idx.names.items() if uri in idx.classes}
