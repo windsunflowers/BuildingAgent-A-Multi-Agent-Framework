@@ -12,11 +12,12 @@ import threading
 import time
 from collections import Counter, defaultdict
 from functools import lru_cache
+from itertools import islice
 from pathlib import Path
 
 import networkx as nx
 from pyparsing import ParseResults
-from rdflib import BNode, Graph, Literal, Namespace, RDF, RDFS, URIRef, Variable
+from rdflib import BNode, Graph, Literal, Namespace, RDF, RDFS, URIRef, Variable, XSD
 from rdflib.paths import Path as RdfPath
 from rdflib.plugins.sparql import CUSTOM_EVALS
 from rdflib.plugins.sparql.evaluate import evalBGP
@@ -24,6 +25,8 @@ from rdflib.plugins.sparql.parser import parseQuery
 from rdflib.plugins.sparql.parserutils import CompValue
 
 from .config import DATA, SPARQL_WORKERS, ROOT, SOURCES, SPARQL_TIMEOUT
+
+SCORING_SPARQL_TIMEOUT = max(25.0, SPARQL_TIMEOUT)
 
 BRICK = Namespace("https://brickschema.org/schema/Brick#")
 REF = Namespace("https://brickschema.org/schema/Brick/ref#")
@@ -236,7 +239,14 @@ class _SparqlWorker:
         try:
             for line in self.proc.stdout:
                 self.queue.put(line)
+        except (OSError, ValueError):
+            pass
         finally:
+            try:
+                if self.proc.stdout:
+                    self.proc.stdout.close()
+            except (OSError, ValueError):
+                pass
             self.queue.put(None)
 
     def alive(self):
@@ -257,11 +267,8 @@ class _SparqlWorker:
             self.proc.wait(timeout=2)
         except Exception:
             pass
-        try:
-            if self.proc.stdout:
-                self.proc.stdout.close()
-        except OSError:
-            pass
+        if self._reader.is_alive() and threading.current_thread() is not self._reader:
+            self._reader.join(timeout=1.0)
 
     def run(self, building, sparql, timeout):
         req = json.dumps({"building": building, "sparql": sparql, "timeout": timeout}, ensure_ascii=False) + "\n"
@@ -426,22 +433,13 @@ class Index:
                         | set(g.subjects(RDFS.subClassOf, None)))
         self.props = set(g.predicates())
         self.blank_labels = {}
-        self.ref_owners = defaultdict(list)
-        for i, (owner, ref) in enumerate(sorted(g.subject_objects(REF.hasExternalReference), key=lambda t: (str(t[0]), str(t[1])))):
-            self.ref_owners[ref].append(owner)
-            if isinstance(ref,BNode):
-                self.blank_labels[ref] = f"_:ref{i}"
         subjects = {s for s in g.subjects() if isinstance(s, URIRef)}
-        self.aliases = {}
-        for ref, name in g.subject_objects(REF.ifcDatabaseID):
-            for owner in self.ref_owners.get(ref, ()):
-                self.aliases[owner] = str(name)
         self.names = {}
         terms = self.classes | self.props | subjects
         for t in sorted(terms, key=str):
             if isinstance(t, URIRef):
                 self.names[t] = t.n3(g.namespace_manager)
-        self.docs = {t: tokens(self.aliases.get(t, local(t))) for t in self.names}
+        self.docs = {t: tokens(local(t)) for t in self.names}
         freq = Counter(w for c in self.docs.values() for w in c)
         self.idf = {w: math.log((len(self.docs)+1)/(n+1))+1 for w,n in freq.items()}
         self.postings = defaultdict(list)
@@ -489,6 +487,8 @@ class Index:
         for s,p,o in sorted(g, key=lambda triple: tuple(map(str, triple))):
             if not isinstance(o, Literal) and p != RDF.type:
                 self.links.add_edge(s,o, triple=(s,p,o))
+                if isinstance(o, BNode) and o not in self.blank_labels:
+                    self.blank_labels[o] = f"_:b{len(self.blank_labels)}"
                 if s in self.data_entities and o in self.data_entities:
                     for sc in self.node_types[s] - self.meta_types:
                         for oc in self.node_types[o] - self.meta_types:
@@ -500,6 +500,19 @@ class Index:
         weights = {w: self.idf[w] * (1+math.log(n)) for w,n in counts.items() if w in self.idf}
         norm = math.sqrt(sum(x*x for x in weights.values())) or 1
         return {w: x/norm for w,x in weights.items()}
+
+    def literal_matches(self, text):
+        """Resolve explicit labels in the question via RDF object lookups, without a field index."""
+        hits = set()
+        for word in set(re.findall(r"\w+(?:[.:/-]\w+)*", text)):
+            for value in {word, word.upper(), word.lower()}:
+                for obj in (Literal(value), Literal(value, datatype=XSD.string)):
+                    for subject in self.g.subjects(None, obj):
+                        if subject in self.data_entities:
+                            hits.add(subject)
+                        elif isinstance(subject, BNode):
+                            hits.update(s for s in self.g.subjects(None, subject) if s in self.data_entities)
+        return hits
 
     def rank(self, text):
         scores = Counter()
@@ -532,53 +545,46 @@ class Index:
             return None
         return min(types, key=lambda c: (not str(c).startswith(str(BRICK)), self.fmt(c)))
 
-    def _type_key(self, node):
-        return tuple(sorted(self.fmt(c) for c in self.node_types.get(node, ())))
+    def _examples(self, triple):
+        """Show a matched edge and, if available, local literal edges one hop beyond it."""
+        _, p, o = triple
+        edge = self.line(triple)
+        if p == RDF.type or isinstance(o, Literal) or o in self.classes:
+            return [edge]
+        values = sorted((self.line((o, k, v)) for k, v in self.g.predicate_objects(o)
+                         if isinstance(v, Literal)))
+        return [f"{edge} . {line}" for line in values[:4]] or [edge]
 
-    def _diverse_chains(self, items, limit=8):
-        buckets = defaultdict(list)
-        for owner, ref, pred, val in sorted(
-                items, key=lambda x: (str(x[3]) == "", self._type_key(x[0]), str(x[0]), str(x[2]), str(x[3]))):
-            buckets[self._type_key(owner)].append(
-                f"{self.line((owner, REF.hasExternalReference, ref))} . {self.line((ref, pred, val))}")
-        out, seen = [], set()
-        keys = sorted(buckets)
-        while len(out) < limit and any(buckets[k] for k in keys):
-            for k in keys:
-                if buckets[k] and len(out) < limit:
-                    line = buckets[k].pop(0)
-                    if line not in seen:
-                        seen.add(line)
-                        out.append(line)
-        return out
+    def _neighborhood(self, node):
+        # Pick one neighbor per outgoing relation before sampling repeated edges.
+        by_predicate = {}
+        for p, o in sorted(self.g.predicate_objects(node), key=lambda pair: tuple(map(str, pair))):
+            if p != RDF.type:
+                by_predicate.setdefault(p, o)
+        samples = [self._examples((node, p, o)) for p, o in by_predicate.items()]
+        lines = [group[0] for group in samples]
+        lines.extend(line for group in samples for line in group[1:])
+        incoming = sorted(self.line(tr) for tr in self.g.triples((None, None, node)))
+        return (lines + incoming[:3])[:8]
 
     def context(self, t):
         g = self.g
         if t in self.props:
-            if t == REF.hasExternalReference:
-                chains = []
-                for ref, owners in self.ref_owners.items():
-                    props = sorted(
-                        ((rp, rv) for rp, rv in g.predicate_objects(ref) if rp != RDF.type),
-                        key=lambda x: (str(x[1]) == "", str(x[0]), str(x[1])))
-                    if props:
-                        rp, rv = props[0]
-                        for owner in owners:
-                            chains.append((owner, ref, rp, rv))
-                if chains:
-                    return self._diverse_chains(chains, 8)
-            else:
-                chains = [(owner, ref, t, val)
-                          for ref, _, val in g.triples((None, t, None))
-                          for owner in self.ref_owners.get(ref, ())]
-                if chains:
-                    return self._diverse_chains(chains, 8)
-            triples = list(g.triples((None,t,None)))[:20]
+            examples = []
+            for triple in islice(g.triples((None, t, None)), 20):
+                s, _, value = triple
+                if isinstance(value, Literal):
+                    parent = next(g.triples((None, None, s)), None)
+                    if parent:
+                        examples.append(f"{self.line(parent)} . {self.line(triple)}")
+                        continue
+                examples.extend(self._examples(triple))
+            return list(dict.fromkeys(examples))[:8]
         elif t in self.classes:
             insts = sorted((s for s in g.subjects(RDF.type, t) if s in self.data_entities), key=str)
             if not insts:
                 insts = sorted(g.subjects(RDF.type, t), key=str)
-            out = [self.line((s, RDF.type, t)) for s in insts[:4]]
+            out = [self.line((s, RDF.type, t)) for s in insts[:2]]
             out.extend(sorted(self.line(row) for row in g.triples((t, RDFS.subClassOf, None)))[:3])
             # For abstract superclasses with 0 direct instances, surface instantiated subclasses and sample instances.
             if not insts and self.inst_subclasses.get(t):
@@ -588,25 +594,13 @@ class Index:
                     sub_inst = next((s for s in sorted(g.subjects(RDF.type, sub), key=str) if s in self.data_entities), None)
                     if sub_inst is not None:
                         out.append(self.line((sub_inst, RDF.type, sub)))
-            # Attach one representative instance's external-reference schema when present.
-            for inst in insts:
-                refs = list(g.objects(inst, REF.hasExternalReference))
-                if not refs:
-                    continue
-                ref_lines = []
-                for ref in refs[:1]:
-                    for rp, rv in sorted(g.predicate_objects(ref), key=lambda x: (x[0] == RDF.type, str(x[1]) == "", str(x[0]))):
-                        ref_lines.append(f"{self.line((inst, REF.hasExternalReference, ref))} . {self.line((ref, rp, rv))}")
-                if ref_lines:
-                    out.extend(ref_lines[:4])
-                    break
+            # Expand only a representative of the retrieved class. The same
+            # edge and literal traversal applies to every vocabulary and graph.
+            if insts:
+                out.extend(self._neighborhood(insts[0]))
             return list(dict.fromkeys(out))[:8]
-        else:
-            triples = list(g.triples((t,None,None))) + list(g.triples((None,None,t)))[:5]
-            for ref in g.objects(t, REF.hasExternalReference):
-                triples.extend(g.triples((ref,None,None)))
-        return sorted({self.line(row) for row in triples},
-                      key=lambda x: ("ref:" not in x and "ifc" not in x and "rdf:type" not in x, x))[:8]
+        types = sorted(self.line(row) for row in g.triples((t, RDF.type, None)))
+        return (types[:2] + self._neighborhood(t))[:8]
 
 
 @lru_cache
@@ -619,6 +613,10 @@ def vg_rag_tool(building, text, k=5):
     ranked = idx.rank(text)
     groups = {"classes": [], "entities": [], "properties": []}
     fallback_classes = []
+    # Literal equality is a separate signal, not a cosine score.
+    exact = idx.literal_matches(text)
+    for node in sorted(exact, key=idx.fmt)[:k]:
+        groups["entities"].append({"term": idx.fmt(node), "literal_match": True, "triples": idx.context(node)})
 
     def class_item(node, score):
         item = {"term": idx.fmt(node), "cosine": round(score, 5), "triples": idx.context(node)}
@@ -642,7 +640,7 @@ def vg_rag_tool(building, text, k=5):
             if len(groups["properties"]) < k:
                 groups["properties"].append({"term": idx.fmt(node), "cosine": round(score, 5), "triples": idx.context(node)})
         elif node in idx.data_entities or not idx.data_entities:
-            if len(groups["entities"]) < k:
+            if node not in exact and len(groups["entities"]) < k:
                 groups["entities"].append({"term": idx.fmt(node), "cosine": round(score, 5), "triples": idx.context(node)})
     for node, score in fallback_classes:
         if len(groups["classes"]) >= k:
@@ -670,6 +668,15 @@ def diagnose_empty_query(building, sparql):
             seen.add(msg)
             hints.append(msg)
 
+    graph_ns = {p: str(ns) for p, ns in g.namespaces()}
+    for decl in parsed[0]:
+        if isinstance(decl, CompValue) and decl.name == "PrefixDecl":
+            prefix = str(decl.get("prefix") or "")
+            iri = str(decl.get("iri") or "")
+            expected = graph_ns.get(prefix)
+            if expected and iri != expected:
+                add(f"Prefix {prefix}: is declared as <{iri}>, but this graph binds {prefix}: to <{expected}>.")
+
     def walk(node):
         if not isinstance(node, CompValue):
             return
@@ -683,15 +690,18 @@ def diagnose_empty_query(building, sparql):
                         sample = ", ".join(idx.fmt(c) for c in subs[:4])
                         add(f"Class {idx.fmt(o)} has 0 direct rdf:type instances but {total} subclass instances "
                             f"({sample}); use rdf:type/rdfs:subClassOf* {idx.fmt(o)} instead of bare rdf:type.")
-                    elif o in idx.classes and direct == 0 and not subs:
-                        add(f"Class {idx.fmt(o)} has 0 instances in this graph; choose an instantiated class from vg_rag_tool/schema.")
+                    elif direct == 0 and not subs:
+                        add(f"Class {idx.fmt(o)} has 0 instances in this graph; choose an instantiated class from the retrieved graph context.")
                 elif isinstance(p, URIRef) and p != RDF.type:
-                    if isinstance(s, URIRef) and s in idx.data_entities and not any(g.triples((s, p, None))):
-                        add(f"Entity {idx.fmt(s)} has no outgoing {idx.fmt(p)} triples in this graph; "
-                            "remove unverified Building containment or hardcoded example URIs.")
-                    if isinstance(o, URIRef) and o in idx.data_entities and not any(g.triples((None, p, o))):
-                        add(f"Entity {idx.fmt(o)} has no incoming {idx.fmt(p)} triples in this graph; "
-                            "remove unverified Building containment or hardcoded example URIs.")
+                    if p not in idx.props:
+                        add(f"Predicate {idx.fmt(p)} does not exist in this graph; check prefix IRIs and retrieved predicates.")
+                    else:
+                        if isinstance(s, URIRef) and s in idx.data_entities and not any(g.triples((s, p, None))):
+                            add(f"Entity {idx.fmt(s)} has no outgoing {idx.fmt(p)} triples in this graph; "
+                                "remove unverified containment or hardcoded example URIs.")
+                        if isinstance(o, URIRef) and o in idx.data_entities and not any(g.triples((None, p, o))):
+                            add(f"Entity {idx.fmt(o)} has no incoming {idx.fmt(p)} triples in this graph; "
+                                "remove unverified containment or hardcoded example URIs.")
         for child in node.values():
             if isinstance(child, CompValue):
                 walk(child)
@@ -716,7 +726,7 @@ def class_relations_tool(building, class_terms, limit=24):
               if e[0] in neighbors and e[2] in neighbors and e not in direct}
     def rank_edge(e):
         line = idx.line(e)
-        return (e not in direct, not (e[1].startswith(str(BRICK)) or e[1].startswith(str(REF))), line)
+        return (e not in direct, not (str(e[1]).startswith(str(BRICK)) or str(e[1]).startswith(str(REF))), line)
     return [idx.line(e) for e in sorted(direct | bridge, key=rank_edge)][:limit]
 
 
@@ -736,6 +746,9 @@ def path_based_rag_tool(building, endpoints, question, cutoff=8, max_paths=3):
 
     # Resolve an endpoint to instantiated graph nodes (preferring instantiated classes & data entities).
     def resolve(key):
+        exact = sorted(idx.literal_matches(key), key=idx.fmt)
+        if exact:
+            return exact[:8], exact[0], None
         hits = idx.rank(key)
         if not hits:
             return [], None, None
@@ -754,9 +767,8 @@ def path_based_rag_tool(building, endpoints, question, cutoff=8, max_paths=3):
     def prop_owners(prop):
         nodes = set()
         for s in idx.g.subjects(prop, None):
-            owners = idx.ref_owners.get(s)
-            if owners:
-                nodes.update(owners)
+            if isinstance(s, BNode):
+                nodes.update(idx.g.subjects(None, s))
             elif s in idx.links:
                 nodes.add(s)
         return sorted(nodes, key=str)
@@ -815,9 +827,6 @@ def path_based_rag_tool(building, endpoints, question, cutoff=8, max_paths=3):
         found = (diverse + overflow)[:max_paths]
         return found, class_paths
 
-    def only_ext_ref(found):
-        return bool(found) and all(len(p["example_edges"]) == 1 and "ref:hasExternalReference" in p["example_edges"][0] for p in found)
-
     def residual_class(anchor_term, anchor_nodes):
         if not question:
             return []
@@ -828,7 +837,7 @@ def path_based_rag_tool(building, endpoints, question, cutoff=8, max_paths=3):
         scores = Counter()
         for w, x in idx.vector(q_counts).items():
             for t, y in idx.postings[w]:
-                if t in idx.instantiated_classes and t != REF.IFCReference:
+                if t in idx.instantiated_classes:
                     scores[t] += x * y
         anchor_set = set(anchor_nodes)
         ranked_res = sorted(
@@ -854,17 +863,16 @@ def path_based_rag_tool(building, endpoints, question, cutoff=8, max_paths=3):
         (left, lterm, lprop), (right, rterm, rprop) = resolved
         both_resolved = (
             bool(left) and bool(right)
-            and lterm != REF.IFCReference and rterm != REF.IFCReference
             and set(left) != set(right)
             and not lprop and not rprop
         )
         found, class_paths = search(left, right)
-        if (not found or only_ext_ref(found)) and question and not (both_resolved and not found):
+        if not found and question and not both_resolved:
             for nodes, term, _ in resolved:
-                if nodes and term != REF.IFCReference:
+                if nodes:
                     alt = residual_class(term, nodes)
                     cand, cand_cls = search(nodes, alt) if alt else ([], [])
-                    if cand and not only_ext_ref(cand):
+                    if cand:
                         found, class_paths = cand, cand_cls
                         break
         if not found and (lprop or rprop):
@@ -872,7 +880,7 @@ def path_based_rag_tool(building, endpoints, question, cutoff=8, max_paths=3):
                                         right or (prop_owners(rprop) if rprop else []))
     if not found and question and not both_resolved:
         hits = [t for t, _ in idx.rank(question) if t not in idx.props]
-        aliased = [n for n in hits if n in idx.aliases]
+        aliased = sorted(idx.literal_matches(question), key=idx.fmt)
         if aliased:
             alt = residual_class(aliased[0], aliased[:1])
             found, class_paths = search(aliased[:1], alt)
@@ -880,7 +888,7 @@ def path_based_rag_tool(building, endpoints, question, cutoff=8, max_paths=3):
             primary_nodes, primary_term = (resolved[0][0], resolved[0][1]) if len(resolved) == 1 and resolved[0][0] else ([], None)
             if not primary_nodes:
                 for c in hits:
-                    if c in idx.instantiated_classes and c != REF.IFCReference:
+                    if c in idx.instantiated_classes:
                         members = instances(c)
                         if set(members) & set(idx.links):
                             primary_nodes, primary_term = members, c
@@ -899,15 +907,12 @@ def path_based_rag_tool(building, endpoints, question, cutoff=8, max_paths=3):
     return result
 
 
-def schema(building):
-    idx = index(building)
-    g = idx.g
-    prefixes = {p:str(ns) for p,ns in g.namespaces() if p in
-                ("ref","brick","bldg","ext","rdf","rdfs","xsd","om","ns2","owl","s4bldg","saref","rec","f","c")}
-    inst = sorted(idx.fmt(t) for t in idx.instantiated_classes if t in idx.names)
-    extra = sorted({idx.fmt(t) for t in g.objects(None, RDF.type) if t in idx.names} - set(inst))
-    return {"prefixes": prefixes, "classes": (inst + extra)[:100],
-            "properties": sorted(idx.fmt(t) for t in idx.props)}
+def schema(building, context):
+    """Provide prefix definitions for the terms in the query context."""
+    used = {"rdf", "rdfs", "xsd"}
+    used.update(re.findall(r"(?<![\w:])([\w.-]+):(?=[\w])", json.dumps(context, ensure_ascii=False)))
+    return {"prefixes": {p: str(ns) for p, ns in graph(building).namespaces()
+                         if p in used or building in ("ifc", "union")}}
 
 
 @lru_cache
