@@ -76,15 +76,22 @@ SPARQL = """Generate one local SPARQL 1.1 SELECT with explicit columns. Return t
 to this question. Establish what one row represents before choosing columns.
 For detail queries project the core entity URIs, the related entities that give the requested relationship
 its meaning (including a shared owner for a pair), and the relevant attributes, types, names or identifiers
-that describe or distinguish them. Keep a readable attribute alongside its owning entity. Preserve the
-direction and ownership of each fact. Do not dump all fields. Omit internal reference wrappers, blank nodes,
-filter-only variables and incidental traversal steps unless requested. Keep all constraints in WHERE.
+that describe or distinguish them. Keep a readable attribute alongside its owning entity ONLY when
+context.entity_properties actually lists that own literal path on that entity's class (or a matched subclass).
+Preserve the direction and ownership of each fact. Do not dump all fields. Omit internal reference wrappers,
+blank nodes, filter-only variables and incidental traversal steps unless requested. Keep all constraints in WHERE.
 Respect explicit requests for a single field, counts or aggregates. Preserve the requested grouping,
 ordering and pagination. Count distinct core entities when counting entities, not expanded attribute rows.
 Use context.entity_properties when available. Follow observed links and literal paths from the correct
 typed owner, including through anonymous nodes. owners is coverage, max_values is per owner and
 distinct_literals counts distinct RDF values. Missing statistics do not establish uniqueness.
-Use OPTIONAL for supplementary attributes with partial coverage, keeping required relations mandatory.
+Check context.entity_properties before adding any supplementary attribute: a path with a "via" field goes
+through a linked child entity and belongs to that child class, NOT directly on the parent. NEVER speculatively
+add an OPTIONAL attribute (such as rdfs:label or a blank-node rdf:type) on a class whose values dict is empty
+or lacks that direct path — when an entity class has no direct literal attributes in context.entity_properties,
+omit its label/attribute column completely and project its URI (plus rdf:type when helpful).
+Use OPTIONAL only for observed supplementary attributes with partial coverage (0 < owners < instances), keeping
+required relations mandatory.
 Bind fields of the same reference via one shared record variable so that their values stay paired.
 Keep original RDF terms in separate columns, one row per actual binding of the requested roles.
 Do not use GROUP_CONCAT or other string packing unless the question explicitly requests concatenation.
@@ -105,8 +112,10 @@ subclass not requested by the user.
 When similarly named classes exist in vg_rag_tool, inspect their actual retrieved instance URIs and ontology subclasses,
 and choose the class whose instances genuinely match the requested domain.
 Distinguish two "A and B" patterns carefully:
-(1) For two explicitly requested independent categories, keep separate URI columns using a type
-pattern for each when one is a known singleton and the other is populated. This is co-listing only.
+(1) For two explicitly requested independent categories, check instances in context.entity_properties:
+when one category's matched class(es) have total instances == 1 (a singleton) and the other is populated,
+co-list them in separate URI columns using a type pattern for each (and any observed single-valued attributes
+on each, with DISTINCT if an intermediate reference node can repeat). This is co-listing only.
 Otherwise use a single entity column with its class and restrict the allowed classes via a type filter.
 Never invent a relationship or multiply two independent lists.
 (2) For two requested roles sharing an owner, bind BOTH as separate typed variables via the same owner
@@ -337,8 +346,9 @@ def query(s, usage):
             unbound = [v for v in columns if all(v not in row for row in s["rows"])]
             if unbound:
                 s["retry"] = (f"Projected column(s) {', '.join(unbound)} are empty (unbound) in all {len(s['rows'])} rows. "
-                              "Do not hide a missing intermediate hop or linked reference chain inside OPTIONAL; "
-                              "verify the exact triple chain in the retrieved graph context.")
+                              "Remove any speculative OPTIONAL attribute whose direct path is not listed on that owner class "
+                              "in context.entity_properties; do not hide a missing intermediate hop or linked reference chain "
+                              "inside OPTIONAL; verify the exact triple chain in the retrieved graph context.")
             else:
                 s["retry"] = None
     except Exception as exc:

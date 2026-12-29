@@ -426,13 +426,135 @@ def execute(building, sparql, timeout=None):
             raise
 
 
+_ANCESTRIES = (RDFS.subClassOf * "*", RDFS.subClassOf * "+")
+_TYPED_PATHS = (RDF.type, *(RDF.type / a for a in _ANCESTRIES))
+
+
+def _extract_classes(triples):
+    """Extract (path, class_uri) constraints per variable from direct and split rdf:type patterns."""
+    supertypes = defaultdict(set)
+    for s, p, o in triples:
+        if p in _ANCESTRIES and isinstance(o, URIRef):
+            supertypes[s].add((RDF.type / p, o))
+    classes = defaultdict(set)
+    for s, p, o in triples:
+        if isinstance(o, URIRef) and p in _TYPED_PATHS:
+            classes[s].add((p, o))
+        elif p == RDF.type and isinstance(o, (Variable, BNode)):
+            classes[s].update(supertypes[o])
+    return classes
+
+
+def _matching_subjects(g, var, cls_set, allowed, limit):
+    """Yield up to limit distinct subjects in g matching every (path, class) constraint on var."""
+    items = list(cls_set)
+    if var in allowed:
+        pool = allowed[var]
+    else:
+        p0, c0 = items[0]
+        pool = g.subjects(p0, c0, unique=True)
+    out = []
+    for subj in pool:
+        if all((subj, p, c) in g for p, c in items):
+            out.append(subj)
+            if len(out) >= limit:
+                break
+    return out
+
+
+def _is_singleton_component(g, comp_vars, comp_triples, comp_classes, allowed, distinct, pv):
+    """Return True if a disconnected component is proven to produce at most 1 row for 1 matched entity."""
+    simple_pred = lambda p: isinstance(p, URIRef) or (
+        isinstance(p, SequencePath) and all(isinstance(x, URIRef) for x in p.args)
+    )
+    for root, cls_set in comp_classes.items():
+        found = _matching_subjects(g, root, cls_set, allowed, 2)
+        if len(found) != 1:
+            continue
+        bound = {root: {found[0]}}
+        unprojected_bnodes = set()
+        remaining = [
+            (s, p, o) for s, p, o in comp_triples
+            if not (isinstance(o, URIRef) and (p in _TYPED_PATHS or p in _ANCESTRIES))
+        ]
+        ok = True
+        progressed = True
+        while progressed and ok:
+            progressed = False
+            for s, p, o in remaining:
+                if s in bound and isinstance(o, (Variable, BNode)) and o not in bound:
+                    if not simple_pred(p):
+                        ok = False
+                        break
+                    vals = set()
+                    for src in bound[s]:
+                        for obj in g.objects(src, p, unique=True):
+                            if o in allowed and obj not in allowed[o]:
+                                continue
+                            if o in comp_classes and not all((obj, cp, cc) in g for cp, cc in comp_classes[o]):
+                                continue
+                            vals.add(obj)
+                            if len(vals) > 8:
+                                break
+                        if len(vals) > 8:
+                            break
+                    if len(vals) > 1:
+                        if distinct and o not in pv and all(isinstance(v, BNode) for v in vals) and len(vals) <= 8:
+                            unprojected_bnodes.add(o)
+                        else:
+                            ok = False
+                            break
+                    bound[o] = vals
+                    progressed = True
+                elif o in bound and isinstance(s, (Variable, BNode)) and s not in bound:
+                    if not simple_pred(p):
+                        ok = False
+                        break
+                    vals = set()
+                    for tgt in bound[o]:
+                        for subj in g.subjects(p, tgt, unique=True):
+                            if s in allowed and subj not in allowed[s]:
+                                continue
+                            if s in comp_classes and not all((subj, cp, cc) in g for cp, cc in comp_classes[s]):
+                                continue
+                            vals.add(subj)
+                            if len(vals) > 8:
+                                break
+                        if len(vals) > 8:
+                            break
+                    if len(vals) > 1:
+                        ok = False
+                        break
+                    bound[s] = vals
+                    progressed = True
+        if ok and comp_vars <= set(bound):
+            if all(len(bound[v]) <= 1 for v in comp_vars if v not in unprojected_bnodes):
+                return True
+    return False
+
+
+def _singleton_colisting_ok(g, comp_vars, triples, allowed, distinct, pv):
+    """Allow two independent typed listings when both are populated and at least one is a 1-row singleton."""
+    if len(comp_vars) != 2:
+        return False
+    singletons = 0
+    for cv in comp_vars:
+        ctriples = [t for t in triples if any(x in cv for x in t)]
+        cclasses = _extract_classes(ctriples)
+        if not cclasses:
+            return False
+        if not all(_matching_subjects(g, v, cs, allowed, 1) for v, cs in cclasses.items()):
+            return False
+        if _is_singleton_component(g, cv, ctriples, cclasses, allowed, distinct, pv):
+            singletons += 1
+    return singletons >= 1
+
+
 def _multivalue_issue(g, triples, constrained, allowed):
     """Look for independent sibling fields with multiple values on the SAME actual owner."""
     branches = defaultdict(list)
-    classes = defaultdict(list)
+    classes = _extract_classes(triples)
     for s, p, o in triples:
-        if isinstance(o, URIRef) and (p == RDF.type or p == RDF.type / (RDFS.subClassOf * "*")):
-            classes[s].append((p, o))
         if not isinstance(o, (Variable, BNode)) or o in constrained:
             continue
         if isinstance(p, URIRef) or (isinstance(p, SequencePath) and all(isinstance(x, URIRef) for x in p.args)):
@@ -472,7 +594,8 @@ def _multivalue_issue(g, triples, constrained, allowed):
             if a == b or (a in links and b in links and nx.has_path(links, a, b)):
                 continue
             # Two typed role entities may be the requested relation itself.
-            if left == right and classes[a] and classes[b] and classes[a] != classes[b]:
+            if (left == right and classes[a] and classes[b] and
+                    {c for _, c in classes[a]} != {c for _, c in classes[b]}):
                 continue
             start = left.args[0] if isinstance(left, SequencePath) else left
             if isinstance(owner, URIRef):
@@ -495,6 +618,8 @@ def _join_issue(g, node):
     """Check joins within a scope. UNION alternatives and subqueries have separate row sets."""
     triples, constrained, connections, allowed = [], set(), [], {}
     expressions = []
+    distinct = False
+    pv = set()
 
     def variables(expr):
         if isinstance(expr, Variable):
@@ -507,6 +632,7 @@ def _join_issue(g, node):
                 yield from variables(child)
 
     def walk(part):
+        nonlocal distinct
         if part.name == "BGP":
             triples.extend(part.triples)
         elif part.name == "Union":
@@ -533,6 +659,10 @@ def _join_issue(g, node):
         elif part.name == "Minus":
             return walk(part.p1)
         elif "p" in part:
+            if part.name == "Distinct":
+                distinct = True
+            if "PV" in part:
+                pv.update(part["PV"])
             if part.name in ("Filter", "Extend"):
                 keys = set(variables(part.expr))
                 if part.name == "Filter":
@@ -556,17 +686,15 @@ def _join_issue(g, node):
         if group:
             joined.add_nodes_from(group)
             nx.add_path(joined, list(group))
-    groups = [sorted(v.n3() for v in group & sources if isinstance(v, Variable))
-              for group in nx.connected_components(joined)]
-    groups = [group for group in groups if group]
-    # For two independent class listings, a proven singleton cannot multiply
-    # the other list. Restrict this exception to two bare type patterns.
-    if len(groups) == 2 and len(triples) == 2 and len(connections) == 2 and not expressions:
-        if all(isinstance(s, Variable) and isinstance(c, URIRef)
-               and p in (RDF.type, RDF.type / (RDFS.subClassOf * "*")) for s, p, c in triples):
-            counts = [len(list(islice(g.subjects(p, c, unique=True), 2))) for _, p, c in triples]
-            if min(counts) == 1:
-                return None
+    comp_vars = [{v for v in group & sources if isinstance(v, Variable)}
+                 for group in nx.connected_components(joined)]
+    comp_vars = [cv for cv in comp_vars if cv]
+    groups = [sorted(v.n3() for v in cv) for cv in comp_vars]
+    # For two independent class listings (optionally decorated with single-valued
+    # attributes), a proven 1-row singleton component cannot multiply the other list.
+    if len(comp_vars) == 2 and not expressions and _singleton_colisting_ok(
+            g, comp_vars, triples, allowed, distinct, pv):
+        return _multivalue_issue(g, triples, constrained, allowed)
     if len(groups) > 1:
         names = " x ".join("{" + ", ".join(group) + "}" for group in groups[:4])
         return (f"Disconnected groups {names} form a Cartesian product. Join related entities with "
