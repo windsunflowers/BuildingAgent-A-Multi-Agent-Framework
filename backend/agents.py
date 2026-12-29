@@ -11,8 +11,8 @@ from rdflib import Literal as RDFLiteral, XSD
 from . import config as cfg
 from .config import Contract, Answer, generate
 from .semantic import (execute, flatten, local, schema, vg_rag_tool, path_based_rag_tool,
-                       class_relations_tool, diagnose_empty_query, diagnose_cartesian_query, projected_vars,
-                       entity_properties, graph, REF)
+                       class_relations_tool, diagnose_empty_query, semantic_columns,
+                       entity_properties, property_context, graph, REF)
 from .external import anchors, analyse, digest, time_series_retrieval_tool, bim_info_retrieval_tool
 
 Mode = Literal["multi", "vg", "path"]
@@ -72,13 +72,27 @@ for whole range. Never request an explicit point name if the question has a devi
 resolves the points. For pure native IFC searches without an equipment ID specify an Ifc class. For genuinely
 unresolved pronouns (e.g. "it", "this unit") or ambiguous single-equipment references return a short clarification
 in the user's language, else empty — never ask for clarification on general or plural queries over all matching entities."""
-SPARQL = """Generate one local SPARQL 1.1 SELECT for the user. Unless the user asks only for a single aggregate/count
-or a single explicit scalar/ID field, project all requested fields together with the core domain entities and
-associated objects that participate in the question's relationship constraints in WHERE (for example, the queried
-subject, its constrained target entities/points, and any shared connecting entity joining them), while excluding
-blank nodes and opaque internal reference-wrapper nodes unless explicitly asked. Retain all join constraints in WHERE.
-Use DISTINCT when duplicate rows would be spurious. Keep aggregates, ordered/limited results and expressions
-self-contained with the requested SELECT projection.
+SPARQL = """Generate one local SPARQL 1.1 SELECT with explicit columns. Return the full semantics relevant
+to this question. Establish what one row represents before choosing columns.
+For detail queries project the core entity URIs, the related entities that give the requested relationship
+its meaning (including a shared owner for a pair), and the relevant attributes, types, names or identifiers
+that describe or distinguish them. Keep a readable attribute alongside its owning entity. Preserve the
+direction and ownership of each fact. Do not dump all fields. Omit internal reference wrappers, blank nodes,
+filter-only variables and incidental traversal steps unless requested. Keep all constraints in WHERE.
+Respect explicit requests for a single field, counts or aggregates. Preserve the requested grouping,
+ordering and pagination. Count distinct core entities when counting entities, not expanded attribute rows.
+Use context.entity_properties when available. Follow observed links and literal paths from the correct
+typed owner, including through anonymous nodes. owners is coverage, max_values is per owner and
+distinct_literals counts distinct RDF values. Missing statistics do not establish uniqueness.
+Use OPTIONAL for supplementary attributes with partial coverage, keeping required relations mandatory.
+Bind fields of the same reference via one shared record variable so that their values stay paired.
+Never join independent multi-valued attributes side by side, even in separate OPTIONALs. If a field
+has max_values > 1 and another branch can repeat, isolate the field in its own subquery grouped by owner
+before joining, e.g. OPTIONAL { SELECT ?owner (GROUP_CONCAT(DISTINCT STR(?v); SEPARATOR=" | ") AS ?values)
+WHERE { ?owner <observed-property-IRI> ?v } GROUP BY ?owner }. Substitute an observed property or path.
+Alternatively use separate UNION branches keyed by owner with separate columns for independent lists.
+Keep all distinct values. DISTINCT on the final rows, SAMPLE, arbitrary MIN/MAX and LIMIT do not fix a
+cross product. A single multi-valued relationship can use one row per actual target.
 Concrete URIs in path_based_rag_tool.paths[].example_edges and vg_rag_tool are relationship pattern examples ONLY:
 unless the user explicitly names that specific entity or ID, ALWAYS generalize them into variables (?x) with
 rdf:type/rdfs:subClassOf* using class_paths — NEVER hardcode an example URI.
@@ -93,12 +107,8 @@ subclass not requested by the user.
 When similarly named classes exist in vg_rag_tool, inspect their actual retrieved instance URIs and ontology subclasses,
 and choose the class whose instances genuinely match the requested domain.
 Distinguish two "A and B" patterns carefully:
-(1) Independent categories in a building (ONLY when the user explicitly names two distinct categories "X and Y"
-without requiring them on the same entity, especially when path_based_rag_tool reports no connecting path between
-their resolved classes): place both independent patterns side-by-side inside the same WHERE block
-(?x rdf:type/rdfs:subClassOf* ... . ?y rdf:type/rdfs:subClassOf* ... .) with SELECT ?x ?y — NEVER split them with
-UNION into sparse single-column rows, NEVER force an unrequested shared-entity join that drops valid instances, and
-NEVER introduce an unrequested second unjoined pattern for a single-concept question (which creates a huge Cartesian product).
+(1) Independent lists without a shared relationship: use UNION with one branch per category and
+distinct output variables. Do not invent a join or cross product between unrelated entities.
 (2) Paired roles on the same entity (asking for both role A and role B attached to each shared entity): bind them as
 separate paired variables on that shared entity with their respective specific classes rather than flattening both into
 one column with UNION/VALUES; when a shared modifier qualifies a coordinated phrase ("<modifier> A and B"), apply the
@@ -110,10 +120,8 @@ rdfs:subClassOf* to a VALUES class variable (?x rdf:type/rdfs:subClassOf* ?clsVa
 direction and single class chain confirmed in the retrieved graph evidence. Never leave requested entities
 unjoined when the question asks for their relationship (avoid accidental Cartesian products), and never wrap a required join or
 requested field in OPTIONAL just to force non-empty rows.
-Keep core domain entity variables as graph URIs: NEVER replace a core entity URI variable with a display label
-(such as rdfs:label), and NEVER add an unrequested required join to an external reference or timeseries node
-(which drops valid entities that have no external reference). When the question asks to classify or group entities
-by type/category, bind their rdf:type class rather than substituting a display label.
+For grouping by type use rdf:type. Preserve the stream owner and return the actual stream identifier
+for a data stream. Never use a stream identifier as a reading. Respect explicit identifier formats.
 When the user asks for an external reference, external identifier/name, or external data stream/timeseries
 (or asks to map entities to external data streams), and retrieved graph triples show that an entity links to an
 external reference or metadata node carrying literal identifiers:
@@ -126,7 +134,10 @@ Empty answers can be correct. During correction preserve all question constraint
 predicate mismatch, keep queries concise (never add speculative multi-branch UNIONs or VALUES+?cls rdfs:subClassOf* scans),
 and keep a valid empty query when the graph has no match."""
 RESPONSE = """Answer concisely in the language of the question using only execution evidence.
-Preserve exact identifiers (URI local names acceptable), units, timestamps, duplicate labels and ambiguity.
+Explain the requested relationships with their core entities and relevant properties. Preserve ownership,
+exact identifiers (URI local names acceptable), units, timestamps, duplicate labels and ambiguity.
+Independent lists are not pairs. Do not infer a relationship from adjacent columns or multiply values.
+Distinguish the number of rows from the number of distinct entities.
 Do not infer absent data from failed execution. When row_summary is provided, all row_count rows were
 retrieved and returned to the user while rows is a representative stratified preview: state the total
 row_count and summarize the full result set accurately from row_summary (covering all distinct types,
@@ -263,12 +274,14 @@ def query(s, usage):
                 if relations:
                     context["class_relations"] = relations
         if req.entity_properties:
-            ep_data = entity_properties(req.building)
-            if ep_data:
+            catalog = entity_properties(req.building)
+            if catalog:
+                ep_data = property_context(req.building)
                 context["entity_properties"] = {
-                    "source": f"05_Entity_Properties/{req.building}_entity_properties.json",
-                    "entities": len(ep_data),
-                    "predicates": sorted({p for props in ep_data.values() for p in props}),
+                    "source": f"02_Semantic_Model/{cfg.SOURCES[req.building]}",
+                    "format": catalog["format"], "source_sha256": catalog["source_sha256"],
+                    "entities": len(catalog["entities"]), "classes": len(ep_data),
+                    "predicates": catalog["predicates"],
                 }
     trace = s["trace_data"]
     trace.update(context=context, tool_calls=list(context), attempt=s["attempts"])
@@ -292,7 +305,7 @@ def query(s, usage):
             pb_view["note"] = pb["note"]
         llm_context["path_based_rag_tool"] = pb_view
     payload = {**req.model_input(), "plan":plan.model_dump(), "schema":schema(s["execution"], llm_context),
-               "context":llm_context, "previous":s.get("sparql"), "feedback":s.get("retry")}
+               "context":llm_context, "previous":s.pop("rejected_query", None) or s.get("sparql"), "feedback":s.get("retry")}
     if s["execution"] in ("ifc","union"):
         payload["instruction"] = "Query the local IFC RDF view directly. Return final answers with all requested fields."
     q = anchor_query(req, plan) if s["scope"] == "interactive" and not s.get("retry") else None
@@ -305,9 +318,13 @@ def query(s, usage):
         elif s["scope"] == "interactive" and (plan.needs_bim or plan.needs_timeseries):
             prompt += " IMPORTANT: ONLY return anchor IDs (?point and/or ?globalID). Readings, dates, statistics and BIM properties do not exist in this graph. Never query them here."
         q = generate(s["model"], Query, prompt, payload, usage).sparql
-    trace["tool_calls"].append("execute_sparql")
-    s["sparql"] = trace["sparql"] = q
+    s["sparql"] = None
     try:
+        trace["tool_calls"].append("validate_semantic_select")
+        columns = semantic_columns(s["execution"], q)
+        trace["projected_variables"] = columns
+        trace["tool_calls"].append("execute_sparql")
+        s["sparql"] = trace["sparql"] = q
         s["rows"] = execute(s["execution"], q)
         s["query_error"] = None
         if not s["rows"]:
@@ -317,16 +334,17 @@ def query(s, usage):
                 "edge direction, available predicates, and unverified constants/containment. Keep legitimate empty results."
             )
         else:
-            unbound = [v for v in projected_vars(s["execution"], q) if all(v not in row for row in s["rows"])]
+            unbound = [v for v in columns if all(v not in row for row in s["rows"])]
             if unbound:
                 s["retry"] = (f"Projected column(s) {', '.join(unbound)} are empty (unbound) in all {len(s['rows'])} rows. "
                               "Do not hide a missing intermediate hop or linked reference chain inside OPTIONAL; "
                               "verify the exact triple chain in the retrieved graph context.")
-            elif len(s["rows"]) > 10000 and (cart := diagnose_cartesian_query(s["execution"], q)):
-                s["retry"] = f"Query returned {len(s['rows'])} rows. {cart}"
             else:
                 s["retry"] = None
     except Exception as exc:
+        if s["sparql"] is None:
+            s["rejected_query"] = q
+            trace["rejected_sparql"] = q
         s["rows"] = []
         s["query_error"] = s["retry"] = str(exc)[:400] or type(exc).__name__
     trace["raw_result"] = s["rows"]

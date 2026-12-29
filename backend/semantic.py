@@ -11,8 +11,8 @@ import sys
 import threading
 import time
 from collections import Counter, defaultdict
-from functools import lru_cache
-from itertools import islice
+from functools import lru_cache, wraps
+from itertools import combinations, islice
 from pathlib import Path
 
 import networkx as nx
@@ -20,7 +20,8 @@ from pyparsing import ParseResults
 from rdflib import BNode, Graph, Literal, Namespace, RDF, RDFS, URIRef, Variable, XSD
 from rdflib.paths import Path as RdfPath, SequencePath
 from rdflib.plugins.sparql import CUSTOM_EVALS
-from rdflib.plugins.sparql.evaluate import evalBGP
+from rdflib.plugins.sparql.evaluate import evalBGP, evalPart
+from rdflib.plugins.sparql.sparql import QueryContext
 from rdflib.plugins.sparql.parser import parseQuery
 from rdflib.plugins.sparql.parserutils import CompValue
 
@@ -38,6 +39,30 @@ VIEW_SHA = "a4e21d7c4c316ed798f136391ed7158523f3e6b49a0b6e3f7dd3f3df5ee16a3f"
 PARSER_LOCK = threading.Lock()
 
 
+def _building_cache(build):
+    """Serialize cold starts per building. lru_cache alone can run concurrent misses twice."""
+    cached = lru_cache(maxsize=None)(build)
+    locks = {name: threading.Lock() for name in SOURCES}
+    fallback = threading.Lock()
+
+    @wraps(build)
+    def get(building):
+        with locks.get(building, fallback):
+            return cached(building)
+
+    get.cache_clear = cached.cache_clear
+    get.cache_info = cached.cache_info
+    return get
+
+
+@_building_cache
+def _ttl_source(building):
+    path = DATA / "02_Semantic_Model" / SOURCES[building]
+    raw = path.read_bytes()
+    g = Graph().parse(data=raw, format="turtle", publicID=path.as_uri())
+    return g, hashlib.sha256(raw).hexdigest()
+
+
 @lru_cache
 def graph(building):
     if building in ("ifc", "union"):
@@ -46,7 +71,7 @@ def graph(building):
         if building == "ifc":
             return Graph().parse(VIEW, format="turtle")
         return graph("TLVL") + graph("ifc")
-    return Graph().parse(DATA / "02_Semantic_Model" / SOURCES[building], format="turtle")
+    return _ttl_source(building)[0]
 
 
 def view_ready():
@@ -128,10 +153,43 @@ def _check_deadline():
         raise TimeoutError(_timeout_msg(getattr(_EXEC_STATE, "timeout", SPARQL_TIMEOUT)))
 
 
+def _optional_subselect(ctx, part):
+    """Evaluate a subselect once in its own scope, retaining all outer bindings.
+
+    RDFLib 7.1.4's correlated LeftJoin yields only the last subselect's projection,
+    losing earlier columns and sometimes even the owner on missing groups.
+    """
+    inner = QueryContext(ctx.graph, initBindings=ctx.initBindings)
+    inner.prologue = ctx.prologue
+    right = list(evalPart(inner, part.p2))
+    # Hash only keys bound in every right row. Sparse rows still need compatibility checks.
+    keys = set(part.p1._vars or ())
+    for row in right:
+        keys.intersection_update(row)
+    keys = tuple(keys)
+    by_key = defaultdict(list)
+    for row in right:
+        by_key[tuple(row[k] for k in keys)].append(row)
+    for left in evalPart(ctx, part.p1):
+        _check_deadline()
+        candidates = (by_key.get(tuple(left[k] for k in keys), ())
+                      if all(k in left for k in keys) else right)
+        found = False
+        for row in candidates:
+            if left.compatible(row):
+                found = True
+                yield left.merge(row)
+        if not found:
+            yield left
+
+
 def _eval_bgp_connected(ctx, part):
     if not getattr(_EXEC_STATE, "active", False):
         raise NotImplementedError()
     _check_deadline()
+    if (part.name == "LeftJoin" and part.expr.name == "TrueFilter"
+            and part.p2.name == "ToMultiSet" and part.p2.p.name != "values"):
+        return _optional_subselect(ctx, part)
     if part.name != "BGP":
         raise NotImplementedError()
     bound = {n for t in part.triples for n in t
@@ -368,15 +426,177 @@ def execute(building, sparql, timeout=None):
             raise
 
 
-def projected_vars(building, sparql):
+def _multivalue_issue(g, triples, constrained, allowed):
+    """Look for independent sibling fields with multiple values on the SAME actual owner."""
+    branches = defaultdict(list)
+    classes = defaultdict(list)
+    for s, p, o in triples:
+        if isinstance(o, URIRef) and (p == RDF.type or p == RDF.type / (RDFS.subClassOf * "*")):
+            classes[s].append((p, o))
+        if not isinstance(o, (Variable, BNode)) or o in constrained:
+            continue
+        if isinstance(p, URIRef) or (isinstance(p, SequencePath) and all(isinstance(x, URIRef) for x in p.args)):
+            branches[s].append((p, o))
+
+    def matches(v, role):
+        return ((role not in allowed or v in allowed[role])
+                and all((v, p, c) in g for p, c in classes[role]))
+
+    def multiple(owner, subject, path, role):
+        # A single reference can itself carry many values. Follow the queried
+        # branch only, stopping as soon as two targets are observed.
+        pending = [(subject, path, role)]
+        seen = {owner}
+        while pending:
+            current, predicate, target = pending.pop()
+            if target in seen:
+                continue
+            seen.add(target)
+            values = (v for v in g.objects(current, predicate, unique=True) if matches(v, target))
+            found = list(islice(values, 2))
+            if len(found) == 2:
+                return True
+            if found:
+                pending.extend((found[0], p, o) for p, o in branches.get(target, ()))
+        return False
+
+    for owner, fields in branches.items():
+        if len(fields) < 2:
+            continue
+        # A path linking the two roles independently of the owner constrains their pairing.
+        links = nx.Graph()
+        for s, _, o in triples:
+            if owner not in (s, o) and isinstance(o, (Variable, BNode)):
+                links.add_edge(s, o)
+        for (left, a), (right, b) in combinations(fields, 2):
+            if a == b or (a in links and b in links and nx.has_path(links, a, b)):
+                continue
+            # Two typed role entities may be the requested relation itself.
+            if left == right and classes[a] and classes[b] and classes[a] != classes[b]:
+                continue
+            start = left.args[0] if isinstance(left, SequencePath) else left
+            if isinstance(owner, URIRef):
+                candidates = [owner]
+            elif owner in allowed:
+                candidates = allowed[owner]
+            else:
+                candidates = g.subjects(start, None, unique=True)
+            for subject in candidates:
+                if (matches(subject, owner) and multiple(owner, subject, left, a)
+                        and multiple(owner, subject, right, b)):
+                    return (f"Multi-valued branches {a.n3()} and {b.n3()} on {owner.n3()} can form a Cartesian "
+                            "product. Keep the owner and both fields. Bind paired fields through the same "
+                            "record, or isolate independent lists with UNION or separate GROUP BY subqueries "
+                            "per owner before joining. Outer DISTINCT cannot fix this.")
+    return None
+
+
+def _join_issue(g, node):
+    """Check joins within a scope. UNION alternatives and subqueries have separate row sets."""
+    triples, constrained, connections, allowed = [], set(), [], {}
+    expressions = []
+
+    def variables(expr):
+        if isinstance(expr, Variable):
+            yield expr
+        elif isinstance(expr, CompValue):
+            for child in expr.values():
+                yield from variables(child)
+        elif isinstance(expr, (list, tuple)):
+            for child in expr:
+                yield from variables(child)
+
+    def walk(part):
+        if part.name == "BGP":
+            triples.extend(part.triples)
+        elif part.name == "Union":
+            connections.append(part["_vars"])
+            return _join_issue(g, part.p1) or _join_issue(g, part.p2)
+        elif part.name == "ToMultiSet":
+            if part.p.name == "values":
+                for key in part.p.res[0] if part.p.res else ():
+                    values = {row[key] for row in part.p.res}
+                    if "UNDEF" not in values:
+                        allowed[key] = values
+                if len(part.p.res) > 1:
+                    connections.append(set(part.p.res[0]))
+            else:
+                project = part.p
+                while "PV" not in project and "p" in project:
+                    project = project.p
+                connections.append(project["PV"] if "PV" in project else part["_vars"])
+                return _join_issue(g, part.p)
+        elif part.name in ("Join", "LeftJoin"):
+            if part.name == "LeftJoin":
+                constrained.update(variables(part.expr))
+            return walk(part.p1) or walk(part.p2)
+        elif part.name == "Minus":
+            return walk(part.p1)
+        elif "p" in part:
+            if part.name in ("Filter", "Extend"):
+                keys = set(variables(part.expr))
+                if part.name == "Filter":
+                    constrained.update(keys)
+                else:
+                    keys.add(part.var)
+                expressions.append(keys)
+            return walk(part.p)
+        return None
+
+    issue = walk(node)
+    if issue:
+        return issue
+    # Include fixed subjects, since two fields on the same named owner share a key.
+    for s, p, o in triples:
+        connections.append({s} | {v for v in (p, o) if isinstance(v, (Variable, BNode))})
+    # Aliases, aggregates and filters can connect bindings but cannot create rows.
+    sources = set().union(*connections)
+    joined = nx.Graph()
+    for group in connections + expressions:
+        if group:
+            joined.add_nodes_from(group)
+            nx.add_path(joined, list(group))
+    groups = [sorted(v.n3() for v in group & sources if isinstance(v, Variable))
+              for group in nx.connected_components(joined)]
+    groups = [group for group in groups if group]
+    if len(groups) > 1:
+        names = " x ".join("{" + ", ".join(group) + "}" for group in groups[:4])
+        return (f"Disconnected groups {names} form a Cartesian product. Join related entities with "
+                "observed links. For independent lists use separate UNION branches.")
+    return _multivalue_issue(g, triples, constrained, allowed)
+
+
+def _select_algebra(building, sparql, *, explicit=False):
+    parsed = _validate_sparql(building, sparql)
+    if explicit and (parsed[1].name != "SelectQuery" or "projection" not in parsed[1]):
+        raise ValueError("Use an explicit SELECT with core entities and question-relevant fields.")
     g = graph(building)
     with PARSER_LOCK:
-        parsed = parseQuery(sparql)
-        if parsed[1].name != "SelectQuery":
-            return []
         from rdflib.plugins.sparql.algebra import translateQuery
-        query = translateQuery(parsed, initNs=dict(g.namespaces()))
-    return [str(v) for v in (query.algebra.get("PV") or [])]
+        return translateQuery(parsed, initNs=dict(g.namespaces())).algebra
+
+
+def projected_vars(building, sparql):
+    algebra = _select_algebra(building, sparql)
+    return [str(v) for v in algebra.PV] if algebra.name == "SelectQuery" else []
+
+
+def diagnose_cartesian_query(building, sparql, *, algebra=None):
+    if algebra is None:
+        try:
+            algebra = _select_algebra(building, sparql)
+        except Exception:
+            return None
+    timed = _TimedGraph(graph(building), time.monotonic() + SPARQL_TIMEOUT, SPARQL_TIMEOUT)
+    return _join_issue(timed, algebra)
+
+
+def semantic_columns(building, sparql):
+    """Validate generated SELECTs before execution. Never trim, reorder or rewrite their columns."""
+    algebra = _select_algebra(building, sparql, explicit=True)
+    if problem := diagnose_cartesian_query(building, sparql, algebra=algebra):
+        raise ValueError(problem)
+    return [str(var) for var in algebra.PV]
 
 
 def flatten(rows):
@@ -614,7 +834,7 @@ class Index:
         return (types[:2] + self._neighborhood(t))[:8]
 
 
-@lru_cache
+@_building_cache
 def index(building):
     return Index(building)
 
@@ -720,55 +940,6 @@ def diagnose_empty_query(building, sparql):
 
     walk(query.algebra)
     return " ".join(hints[:4]) if hints else None
-
-
-def diagnose_cartesian_query(building, sparql):
-    """Detect disconnected variable groups (Cartesian product) across a query's BGPs."""
-    try:
-        parsed = _validate_sparql(building, sparql)
-        g = graph(building)
-        with PARSER_LOCK:
-            from rdflib.plugins.sparql.algebra import translateQuery
-            query = translateQuery(parsed, initNs=dict(g.namespaces()))
-    except Exception:
-        return None
-    adj = defaultdict(set)
-
-    def walk(node):
-        if not isinstance(node, CompValue):
-            return
-        if node.name == "BGP":
-            for s, p, o in node.triples:
-                vs = [str(x) for x in (s, p, o) if isinstance(x, Variable)]
-                for v in vs:
-                    adj[v].update(vs)
-        for child in node.values():
-            if isinstance(child, CompValue):
-                walk(child)
-
-    walk(query.algebra)
-    if len(adj) < 2:
-        return None
-    seen, comps = set(), []
-    for v in sorted(adj):
-        if v in seen:
-            continue
-        comp, stack = [], [v]
-        seen.add(v)
-        while stack:
-            cur = stack.pop()
-            comp.append("?" + cur)
-            for nxt in sorted(adj[cur]):
-                if nxt not in seen:
-                    seen.add(nxt)
-                    stack.append(nxt)
-        comps.append(sorted(comp))
-    if len(comps) > 1:
-        groups = " x ".join("{" + ", ".join(c) + "}" for c in comps[:4])
-        return (f"Query contains disconnected variable groups ({groups}), producing a large Cartesian product. "
-                "Join related variables with an observed predicate from the retrieved graph context, "
-                "or query a single unified class instead of unrelated unjoined classes.")
-    return None
 
 
 def class_relations_tool(building, class_terms, limit=24):
@@ -976,16 +1147,131 @@ def path_based_rag_tool(building, endpoints, question, cutoff=8, max_paths=3):
     return result
 
 
-ENTITY_PROPERTIES_DIR = DATA / "05_Entity_Properties"
+PROPERTY_FORMAT = "entity_paths_v1"
 
 
-@lru_cache
+def build_entity_properties(idx):
+    """Index actual forward simple paths, never an inferred join of class-level edges."""
+    g = idx.g
+    roots = {s for s in idx.data_entities
+             if not any(str(c).startswith(_META_NS) for c in idx.node_types[s])}
+
+    @lru_cache(None)
+    def name(term):
+        return term.n3(g.namespace_manager)
+
+    @lru_cache(None)
+    def edges(node):
+        return tuple(g.predicate_objects(node))
+
+    @lru_cache(None)
+    def types(node):
+        return sorted(name(c) for c in g.objects(node, RDF.type) if isinstance(c, URIRef))
+
+    def traversable(node):
+        return (isinstance(node, BNode) or node in roots or
+                (isinstance(node, URIRef) and node not in idx.classes and node not in idx.props
+                 and not idx.node_types.get(node) and not str(node).startswith(_SCHEMA_DEF_NS)))
+
+    entities, classes = {}, {}
+    distinct = defaultdict(set)
+    predicates = set()
+    for root in sorted(roots, key=name):
+        values = defaultdict(set)
+        # Stop only on a repeated node within this branch. Shared nodes must
+        # remain reachable from every sibling branch and every other root.
+        stack = [(root, "", {root})]
+        while stack:
+            node, prefix, visited = stack.pop()
+            for predicate, target in edges(node):
+                prop = name(predicate)
+                predicates.add(prop)
+                path = prefix + prop
+                if predicate == RDF.type:
+                    if prefix:
+                        values[path].add(target)
+                    continue
+                if target in visited:
+                    continue
+                values[path].add(target)
+                if traversable(target):
+                    stack.append((target, path + "/", visited | {target}))
+
+        entities[name(root)] = {"types": types(root), "paths": sorted(values)}
+        for cls in types(root):
+            group = classes.setdefault(cls, {"instances": 0, "paths": {}})
+            group["instances"] += 1
+            for path, targets in values.items():
+                entry = group["paths"].setdefault(path, {
+                    "owners": 0, "max_values": 0, "kinds": set(), "target_types": set()})
+                entry["owners"] += 1
+                entry["max_values"] = max(entry["max_values"], len(targets))
+                for obj in targets:
+                    if isinstance(obj, Literal):
+                        kind = name(obj.datatype or (RDF.langString if obj.language else XSD.string))
+                        distinct[cls, path].add(obj)
+                    else:
+                        kind = "blank" if isinstance(obj, BNode) else "iri"
+                        if not path.endswith("/rdf:type"):
+                            entry["target_types"].update(types(obj))
+                    entry["kinds"].add(kind)
+    for cls, group in classes.items():
+        for path, entry in group["paths"].items():
+            for key in ("kinds", "target_types"):
+                entry[key] = sorted(entry[key])
+            if (cls, path) in distinct:
+                entry["distinct_literals"] = len(distinct[cls, path])
+    used = set(predicates) | set(classes) | set(entities)
+    for group in classes.values():
+        for info in group["paths"].values():
+            used.update(info["kinds"])
+            used.update(info["target_types"])
+    prefixes = {term.partition(":")[0] for term in used if not term.startswith("<")}
+    return {"format": PROPERTY_FORMAT, "predicates": sorted(predicates),
+            "prefixes": {p: str(ns) for p, ns in g.namespaces() if p in prefixes},
+            "classes": classes, "entities": entities}
+
+
+@_building_cache
 def entity_properties(building):
-    """Load precomputed entity-to-predicates mapping from Data/05_Entity_Properties when present."""
-    path = ENTITY_PROPERTIES_DIR / f"{building}_entity_properties.json"
-    if not path.is_file():
+    """Derive paths from the same in-memory TTL used for retrieval and execution."""
+    if building not in SOURCES:
         return None
-    return json.loads(path.read_text("utf-8-sig"))
+    catalog = build_entity_properties(index(building))
+    catalog["source_sha256"] = _ttl_source(building)[1]
+    return catalog
+
+
+@_building_cache
+def property_context(building):
+    """Factor long routes at typed entities, retaining nested value paths and named references."""
+    catalog = entity_properties(building)
+    # A named leaf carrying literals can serve as a reference record. For
+    # non-leaf entities expose their fields under their own class instead.
+    linked = {cls for cls, group in catalog["classes"].items()
+              if any("iri" in info["kinds"] and info["target_types"]
+                     for path, info in group["paths"].items() if "/" not in path)}
+    result = {}
+    for cls, group in catalog["classes"].items():
+        links, literals = {}, {}
+        paths = group["paths"]
+        for path, info in paths.items():
+            if path.endswith("/rdf:type"):
+                continue
+            # A slash inside an absolute IRI is not a path separator.
+            parts = re.split(r"/(?![^<]*>)", path)
+            via = [paths["/".join(parts[:i])] for i in range(1, len(parts))]
+            named = [step for step in via if "iri" in step["kinds"] and step["target_types"]]
+            if not named and ("iri" in info["kinds"] or "blank" in info["kinds"]):
+                links[path] = info["target_types"] or info["kinds"]
+            if "distinct_literals" in info and not any(
+                    linked.intersection(step["target_types"]) for step in named):
+                item = {k: info[k] for k in ("owners", "max_values", "distinct_literals", "kinds")}
+                if named:
+                    item["via"] = named[0]["target_types"]
+                literals[path] = item
+        result[cls] = {"instances": group["instances"], "links": links, "values": literals}
+    return result
 
 
 def schema(building, context):
