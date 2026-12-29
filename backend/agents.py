@@ -86,13 +86,11 @@ typed owner, including through anonymous nodes. owners is coverage, max_values i
 distinct_literals counts distinct RDF values. Missing statistics do not establish uniqueness.
 Use OPTIONAL for supplementary attributes with partial coverage, keeping required relations mandatory.
 Bind fields of the same reference via one shared record variable so that their values stay paired.
-Never join independent multi-valued attributes side by side, even in separate OPTIONALs. If a field
-has max_values > 1 and another branch can repeat, isolate the field in its own subquery grouped by owner
-before joining, e.g. OPTIONAL { SELECT ?owner (GROUP_CONCAT(DISTINCT STR(?v); SEPARATOR=" | ") AS ?values)
-WHERE { ?owner <observed-property-IRI> ?v } GROUP BY ?owner }. Substitute an observed property or path.
-Alternatively use separate UNION branches keyed by owner with separate columns for independent lists.
-Keep all distinct values. DISTINCT on the final rows, SAMPLE, arbitrary MIN/MAX and LIMIT do not fix a
-cross product. A single multi-valued relationship can use one row per actual target.
+Keep original RDF terms in separate columns, one row per actual binding of the requested roles.
+Do not use GROUP_CONCAT or other string packing unless the question explicitly requests concatenation.
+Do not use UNION by default. Reserve it for genuine alternative patterns that cannot share one pattern.
+Do not aggregate just to avoid repeating an owner. Omit unrelated multi-valued decorations that would
+multiply a relationship. Use DISTINCT only to remove spurious duplicate tuples, never to hide missing joins.
 Concrete URIs in path_based_rag_tool.paths[].example_edges and vg_rag_tool are relationship pattern examples ONLY:
 unless the user explicitly names that specific entity or ID, ALWAYS generalize them into variables (?x) with
 rdf:type/rdfs:subClassOf* using class_paths — NEVER hardcode an example URI.
@@ -107,12 +105,14 @@ subclass not requested by the user.
 When similarly named classes exist in vg_rag_tool, inspect their actual retrieved instance URIs and ontology subclasses,
 and choose the class whose instances genuinely match the requested domain.
 Distinguish two "A and B" patterns carefully:
-(1) Independent lists without a shared relationship: use UNION with one branch per category and
-distinct output variables. Do not invent a join or cross product between unrelated entities.
-(2) Paired roles on the same entity (asking for both role A and role B attached to each shared entity): bind them as
-separate paired variables on that shared entity with their respective specific classes rather than flattening both into
-one column with UNION/VALUES; when a shared modifier qualifies a coordinated phrase ("<modifier> A and B"), apply the
-matching qualified class to both sides rather than leaving one side at an unqualified superclass.
+(1) For two explicitly requested independent categories, keep separate URI columns using a type
+pattern for each when one is a known singleton and the other is populated. This is co-listing only.
+Otherwise use a single entity column with its class and restrict the allowed classes via a type filter.
+Never invent a relationship or multiply two independent lists.
+(2) For two requested roles sharing an owner, bind BOTH as separate typed variables via the same owner
+in one WHERE. Project the owner and both raw role URIs together for every matching tuple, even if each
+role has multiple matches. Do not split the roles into separate rows or collapse to a list per owner.
+Apply shared qualifiers to both roles. Preserve any additional constraints between the roles.
 No external calls, no FROM, no LIMIT unless asked. No markdown.
 Follow class_paths/example_edges from path_based_rag_tool, class_relations, and predicate chains from vg_rag_tool rather than
 guessing direct links. NEVER use speculative multi-branch UNIONs guessing forward/inverse predicates or apply

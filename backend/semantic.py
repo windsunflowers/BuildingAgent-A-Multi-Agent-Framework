@@ -485,9 +485,9 @@ def _multivalue_issue(g, triples, constrained, allowed):
                 if (matches(subject, owner) and multiple(owner, subject, left, a)
                         and multiple(owner, subject, right, b)):
                     return (f"Multi-valued branches {a.n3()} and {b.n3()} on {owner.n3()} can form a Cartesian "
-                            "product. Keep the owner and both fields. Bind paired fields through the same "
-                            "record, or isolate independent lists with UNION or separate GROUP BY subqueries "
-                            "per owner before joining. Outer DISTINCT cannot fix this.")
+                            "product. Preserve the owner and raw entity bindings. Use a shared record for "
+                            "paired fields, type each requested role explicitly and omit unrelated repeating "
+                            "decorations. Do not aggregate identifiers into strings.")
     return None
 
 
@@ -559,10 +559,18 @@ def _join_issue(g, node):
     groups = [sorted(v.n3() for v in group & sources if isinstance(v, Variable))
               for group in nx.connected_components(joined)]
     groups = [group for group in groups if group]
+    # For two independent class listings, a proven singleton cannot multiply
+    # the other list. Restrict this exception to two bare type patterns.
+    if len(groups) == 2 and len(triples) == 2 and len(connections) == 2 and not expressions:
+        if all(isinstance(s, Variable) and isinstance(c, URIRef)
+               and p in (RDF.type, RDF.type / (RDFS.subClassOf * "*")) for s, p, c in triples):
+            counts = [len(list(islice(g.subjects(p, c, unique=True), 2))) for _, p, c in triples]
+            if min(counts) == 1:
+                return None
     if len(groups) > 1:
         names = " x ".join("{" + ", ".join(group) + "}" for group in groups[:4])
         return (f"Disconnected groups {names} form a Cartesian product. Join related entities with "
-                "observed links. For independent lists use separate UNION branches.")
+                "observed links. For independent lists bind one entity and its type with a class filter.")
     return _multivalue_issue(g, triples, constrained, allowed)
 
 
