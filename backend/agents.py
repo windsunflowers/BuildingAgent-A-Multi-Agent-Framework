@@ -12,7 +12,7 @@ from . import config as cfg
 from .config import Contract, Answer, generate
 from .semantic import (execute, flatten, local, schema, vg_rag_tool, path_based_rag_tool,
                        class_relations_tool, diagnose_empty_query, diagnose_cartesian_query, projected_vars,
-                       property_catalog, graph, REF)
+                       entity_properties, graph, REF)
 from .external import anchors, analyse, digest, time_series_retrieval_tool, bim_info_retrieval_tool
 
 Mode = Literal["multi", "vg", "path"]
@@ -23,13 +23,12 @@ class Ask(Contract):
     question: str = Field(min_length=1, max_length=3000)
     building: Building = "TLVL"
     mode: Mode = "multi"
-    global_properties: bool = True
-    class_properties: bool = True
+    entity_properties: bool = True
     model: str = ""
     history: list[dict[str, str]] = Field(default_factory=list, max_length=6)
 
     def model_input(self):
-        return self.model_dump(exclude={"model", "global_properties", "class_properties"})
+        return self.model_dump(exclude={"model", "entity_properties"})
 
 
 class Plan(Contract):
@@ -236,6 +235,7 @@ def query(s, usage):
     native = (s["scope"] == "interactive" and req.building == "TLVL" and plan.ifc_type
               and plan.needs_bim and not plan.needs_timeseries and not anchor_query(req,plan)
               and not re.search(r"\b(?:CHR|CHWP)[_-]\d+",req.question,re.I|re.ASCII))
+    ep_data = None
     if native or s["scope"] == "ifc":
         context["native_ifc"] = plan.ifc_type
     else:
@@ -262,17 +262,21 @@ def query(s, usage):
                 relations = class_relations_tool(req.building, seed_classes)
                 if relations:
                     context["class_relations"] = relations
-        if req.global_properties or req.class_properties:
-            catalog = property_catalog(req.building)
-            if req.global_properties:
-                context["global_properties"] = catalog["global_properties"]
-            if req.class_properties:
-                context["class_properties"] = catalog["class_properties"]
+        if req.entity_properties:
+            ep_data = entity_properties(req.building)
+            if ep_data:
+                context["entity_properties"] = {
+                    "source": f"05_Entity_Properties/{req.building}_entity_properties.json",
+                    "entities": len(ep_data),
+                    "predicates": sorted({p for props in ep_data.values() for p in props}),
+                }
     trace = s["trace_data"]
     trace.update(context=context, tool_calls=list(context), attempt=s["attempts"])
     if native or s["scope"] == "ifc" and s["execution"] != "ifc":
         return
     llm_context = dict(context)
+    if ep_data:
+        llm_context["entity_properties"] = ep_data
     if "path_based_rag_tool" in llm_context:
         pb = llm_context["path_based_rag_tool"]
         pb_view = {

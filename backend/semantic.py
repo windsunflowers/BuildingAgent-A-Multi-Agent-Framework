@@ -976,17 +976,16 @@ def path_based_rag_tool(building, endpoints, question, cutoff=8, max_paths=3):
     return result
 
 
+ENTITY_PROPERTIES_DIR = DATA / "05_Entity_Properties"
+
+
 @lru_cache
-def property_catalog(building):
-    """All predicates and observed outgoing predicates per explicit rdf:type, including blank subjects."""
-    idx = index(building)
-    by_type = defaultdict(set)
-    for subject, cls in idx.g.subject_objects(RDF.type):
-        by_type[idx.fmt(cls)].update(idx.fmt(p) for p in idx.g.predicates(subject))
-    return {
-        "global_properties": sorted(idx.fmt(p) for p in idx.props),
-        "class_properties": {cls: sorted(props) for cls, props in sorted(by_type.items())},
-    }
+def entity_properties(building):
+    """Load precomputed entity-to-predicates mapping from Data/05_Entity_Properties when present."""
+    path = ENTITY_PROPERTIES_DIR / f"{building}_entity_properties.json"
+    if not path.is_file():
+        return None
+    return json.loads(path.read_text("utf-8-sig"))
 
 
 def schema(building, context):
