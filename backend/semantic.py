@@ -1330,6 +1330,7 @@ def build_entity_properties(idx):
 
     entities, classes = {}, {}
     distinct = defaultdict(set)
+    target_stats = defaultdict(dict)
     predicates = set()
     for root in sorted(roots, key=name):
         values = defaultdict(set)
@@ -1361,6 +1362,7 @@ def build_entity_properties(idx):
                     "owners": 0, "max_values": 0, "kinds": set(), "target_types": set()})
                 entry["owners"] += 1
                 entry["max_values"] = max(entry["max_values"], len(targets))
+                tc_counts = Counter()
                 for obj in targets:
                     if isinstance(obj, Literal):
                         kind = name(obj.datatype or (RDF.langString if obj.language else XSD.string))
@@ -1368,8 +1370,17 @@ def build_entity_properties(idx):
                     else:
                         kind = "blank" if isinstance(obj, BNode) else "iri"
                         if not path.endswith("/rdf:type"):
-                            entry["target_types"].update(types(obj))
+                            obj_types = types(obj)
+                            entry["target_types"].update(obj_types)
+                            for tc in obj_types:
+                                tc_counts[tc] += 1
                     entry["kinds"].add(kind)
+                if tc_counts:
+                    stats = target_stats[cls, path]
+                    for tc, cnt in tc_counts.items():
+                        stat = stats.setdefault(tc, {"owners": 0, "max_values": 0})
+                        stat["owners"] += 1
+                        stat["max_values"] = max(stat["max_values"], cnt)
     for cls, group in classes.items():
         supers = superclasses(class_uris[cls]) if cls in class_uris else []
         if supers:
@@ -1379,6 +1390,9 @@ def build_entity_properties(idx):
                 entry[key] = sorted(entry[key])
             if (cls, path) in distinct:
                 entry["distinct_literals"] = len(distinct[cls, path])
+            if (cls, path) in target_stats:
+                entry["target_stats"] = {tc: target_stats[cls, path][tc]
+                                         for tc in sorted(target_stats[cls, path])}
     used = set(predicates) | set(classes) | set(entities)
     for group in classes.values():
         used.update(group.get("superclasses", ()))
@@ -1439,9 +1453,9 @@ def property_context(building):
                      if "iri" in via[i - 1]["kinds"] and via[i - 1]["target_types"]]
             if not named and ("iri" in info["kinds"] or "blank" in info["kinds"]):
                 links[path] = {
-                    "targets": info["target_types"] or info["kinds"],
                     "owners": info["owners"],
                     "max_values": info["max_values"],
+                    "targets": info.get("target_stats") or info["target_types"] or info["kinds"],
                 }
             if "distinct_literals" in info:
                 if not named:

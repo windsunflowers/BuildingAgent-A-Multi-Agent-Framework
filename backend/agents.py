@@ -83,9 +83,10 @@ blank nodes, filter-only variables and incidental traversal steps unless request
 Respect explicit requests for a single field, counts or aggregates. Preserve the requested grouping,
 ordering and pagination. Count distinct core entities when counting entities, not expanded attribute rows.
 Use context.entity_properties when available. Follow observed links and literal paths from the correct
-typed owner, including through anonymous nodes. On both links and values, owners is coverage out of instances
-and max_values is per owner (max_values > 1 on a blank-node link means repeating wrappers: use DISTINCT when
-projecting past them); distinct_literals counts distinct RDF values. Missing statistics do not establish uniqueness.
+typed owner, including through anonymous nodes. On both links (including per-target-class entries in links.targets)
+and values, owners is coverage out of instances and max_values is per owner (max_values > 1 on a blank-node link
+means repeating wrappers: use DISTINCT when projecting past them); distinct_literals counts distinct RDF values.
+Missing statistics do not establish uniqueness.
 When superclasses is listed on an instantiated class, use it to see which concrete classes inherit from a general
 category (and whether a similarly named class actually matches that superclass) and to check their values dicts.
 Check context.entity_properties before adding any supplementary attribute: a path with a "via" field goes
