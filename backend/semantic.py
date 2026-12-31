@@ -550,10 +550,15 @@ def _singleton_colisting_ok(g, comp_vars, triples, allowed, distinct, pv):
     return singletons >= 1
 
 
-def _multivalue_issue(g, triples, constrained, allowed):
+def _multivalue_issue(g, triples, constrained, allowed, mandatory, projected):
     """Look for independent sibling fields with multiple values on the SAME actual owner."""
     branches = defaultdict(list)
-    classes = _extract_classes(triples)
+    classes = _extract_classes(mandatory)
+    # A split type variable ranges only over types satisfying its ancestry path.
+    ancestry = defaultdict(set)
+    for s, p, o in mandatory:
+        if p in _ANCESTRIES and isinstance(o, URIRef):
+            ancestry[s].add((p, o))
     for s, p, o in triples:
         if not isinstance(o, (Variable, BNode)) or o in constrained:
             continue
@@ -562,7 +567,8 @@ def _multivalue_issue(g, triples, constrained, allowed):
 
     def matches(v, role):
         return ((role not in allowed or v in allowed[role])
-                and all((v, p, c) in g for p, c in classes[role]))
+                and all((v, p, c) in g for p, c in classes[role])
+                and all((v, p, c) in g for p, c in ancestry[role]))
 
     def multiple(owner, subject, path, role):
         # A single reference can itself carry many values. Follow the queried
@@ -593,10 +599,12 @@ def _multivalue_issue(g, triples, constrained, allowed):
         for (left, a), (right, b) in combinations(fields, 2):
             if a == b or (a in links and b in links and nx.has_path(links, a, b)):
                 continue
-            # Two typed role entities may be the requested relation itself.
-            if (left == right and classes[a] and classes[b] and
-                    {c for _, c in classes[a]} != {c for _, c in classes[b]}):
-                continue
+            # Only mandatory, projected entity roles define a joint row.
+            # Optional decorations and hidden witnesses do not define pairs.
+            joint = ({a, b} <= projected and (owner, left, a) in mandatory
+                     and (owner, right, b) in mandatory and classes[a] and classes[b]
+                     and {c for _, c in classes[a]} != {c for _, c in classes[b]}
+                     and left == right and left != RDF.type)
             start = left.args[0] if isinstance(left, SequencePath) else left
             if isinstance(owner, URIRef):
                 candidates = [owner]
@@ -607,9 +615,20 @@ def _multivalue_issue(g, triples, constrained, allowed):
             for subject in candidates:
                 if (matches(subject, owner) and multiple(owner, subject, left, a)
                         and multiple(owner, subject, right, b)):
+                    if joint:
+                        # Exempt only the role bindings themselves. Repeating
+                        # descendants still multiply each individual pair.
+                        def decorated(path, role):
+                            return any(multiple(role, entity, p, child)
+                                       for entity in g.objects(subject, path, unique=True)
+                                       if matches(entity, role)
+                                       for p, child in branches.get(role, ()) if child != owner)
+                        if not decorated(left, a) and not decorated(right, b):
+                            continue
                     return (f"Multi-valued branches {a.n3()} and {b.n3()} on {owner.n3()} can form a Cartesian "
                             "product. Preserve the owner and raw entity bindings. Use a shared record for "
-                            "paired fields, type each requested role explicitly and omit unrelated repeating "
+                            "paired fields. For requested pairs bind both typed roles mandatorily and project both URIs. "
+                            "For existence only use FILTER EXISTS. Omit repeating "
                             "decorations. Do not aggregate identifiers into strings.")
     return None
 
@@ -631,10 +650,14 @@ def _join_issue(g, node):
             for child in expr:
                 yield from variables(child)
 
-    def walk(part):
+    mandatory = set()
+
+    def walk(part, required=True):
         nonlocal distinct
         if part.name == "BGP":
             triples.extend(part.triples)
+            if required:
+                mandatory.update(part.triples)
         elif part.name == "Union":
             connections.append(part["_vars"])
             return _join_issue(g, part.p1) or _join_issue(g, part.p2)
@@ -654,10 +677,11 @@ def _join_issue(g, node):
                 return _join_issue(g, part.p)
         elif part.name in ("Join", "LeftJoin"):
             if part.name == "LeftJoin":
-                constrained.update(variables(part.expr))
-            return walk(part.p1) or walk(part.p2)
+                if keys := set(variables(part.expr)):
+                    expressions.append(keys)
+            return walk(part.p1, required) or walk(part.p2, required and part.name == "Join")
         elif part.name == "Minus":
-            return walk(part.p1)
+            return walk(part.p1, required)
         elif "p" in part:
             if part.name == "Distinct":
                 distinct = True
@@ -666,11 +690,16 @@ def _join_issue(g, node):
             if part.name in ("Filter", "Extend"):
                 keys = set(variables(part.expr))
                 if part.name == "Filter":
-                    constrained.update(keys)
+                    # A text/range filter is not a uniqueness constraint.
+                    expr = part.expr
+                    if (isinstance(expr, CompValue) and expr.name == "RelationalExpression"
+                            and expr.op == "=" and isinstance(expr.other, URIRef)
+                            and isinstance(expr.expr, Variable) and required):
+                        constrained.add(expr.expr)
                 else:
                     keys.add(part.var)
                 expressions.append(keys)
-            return walk(part.p)
+            return walk(part.p, required)
         return None
 
     issue = walk(node)
@@ -694,12 +723,12 @@ def _join_issue(g, node):
     # attributes), a proven 1-row singleton component cannot multiply the other list.
     if len(comp_vars) == 2 and not expressions and _singleton_colisting_ok(
             g, comp_vars, triples, allowed, distinct, pv):
-        return _multivalue_issue(g, triples, constrained, allowed)
+        return _multivalue_issue(g, triples, constrained, allowed, mandatory, pv)
     if len(groups) > 1:
         names = " x ".join("{" + ", ".join(group) + "}" for group in groups[:4])
         return (f"Disconnected groups {names} form a Cartesian product. Join related entities with "
                 "observed links. For independent lists bind one entity and its type with a class filter.")
-    return _multivalue_issue(g, triples, constrained, allowed)
+    return _multivalue_issue(g, triples, constrained, allowed, mandatory, pv)
 
 
 def _select_algebra(building, sparql, *, explicit=False):
