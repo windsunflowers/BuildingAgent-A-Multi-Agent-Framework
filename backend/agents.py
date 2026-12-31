@@ -83,10 +83,13 @@ blank nodes, filter-only variables and incidental traversal steps unless request
 Respect explicit requests for a single field, counts or aggregates. Preserve the requested grouping,
 ordering and pagination. Count distinct core entities when counting entities, not expanded attribute rows.
 Use context.entity_properties when available. Follow observed links and literal paths from the correct
-typed owner, including through anonymous nodes. owners is coverage, max_values is per owner and
-distinct_literals counts distinct RDF values. Missing statistics do not establish uniqueness.
+typed owner, including through anonymous nodes. On both links and values, owners is coverage out of instances
+and max_values is per owner (max_values > 1 on a blank-node link means repeating wrappers: use DISTINCT when
+projecting past them); distinct_literals counts distinct RDF values. Missing statistics do not establish uniqueness.
+When superclasses is listed on an instantiated class, use it to see which concrete classes inherit from a general
+category (and whether a similarly named class actually matches that superclass) and to check their values dicts.
 Check context.entity_properties before adding any supplementary attribute: a path with a "via" field goes
-through a linked child entity and belongs to that child class, NOT directly on the parent. NEVER speculatively
+through a linked leaf reference record, NOT a direct literal on the parent. NEVER speculatively
 add an OPTIONAL attribute (such as rdfs:label or a blank-node rdf:type) on a class whose values dict is empty
 or lacks that direct path — when an entity class has no direct literal attributes in context.entity_properties,
 omit its label/attribute column completely and project its URI (plus rdf:type when helpful).

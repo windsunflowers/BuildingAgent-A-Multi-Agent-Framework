@@ -10,7 +10,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, deque
 from functools import lru_cache, wraps
 from itertools import combinations, islice
 from pathlib import Path
@@ -1304,6 +1304,25 @@ def build_entity_properties(idx):
     def types(node):
         return sorted(name(c) for c in g.objects(node, RDF.type) if isinstance(c, URIRef))
 
+    class_uris = {name(c): c for c in idx.classes if isinstance(c, URIRef)}
+
+    @lru_cache(None)
+    def superclasses(cls_uri):
+        seen, out, todo = {cls_uri}, [], deque([cls_uri])
+        while todo:
+            cur = todo.popleft()
+            parents = sorted(
+                (o for o in g.objects(cur, RDFS.subClassOf)
+                 if isinstance(o, URIRef) and o not in seen and o not in idx.meta_types
+                 and not str(o).startswith(_META_NS)),
+                key=name,
+            )
+            for parent in parents:
+                seen.add(parent)
+                out.append(name(parent))
+                todo.append(parent)
+        return out
+
     def traversable(node):
         return (isinstance(node, BNode) or node in roots or
                 (isinstance(node, URIRef) and node not in idx.classes and node not in idx.props
@@ -1352,6 +1371,9 @@ def build_entity_properties(idx):
                             entry["target_types"].update(types(obj))
                     entry["kinds"].add(kind)
     for cls, group in classes.items():
+        supers = superclasses(class_uris[cls]) if cls in class_uris else []
+        if supers:
+            group["superclasses"] = supers
         for path, entry in group["paths"].items():
             for key in ("kinds", "target_types"):
                 entry[key] = sorted(entry[key])
@@ -1359,6 +1381,7 @@ def build_entity_properties(idx):
                 entry["distinct_literals"] = len(distinct[cls, path])
     used = set(predicates) | set(classes) | set(entities)
     for group in classes.values():
+        used.update(group.get("superclasses", ()))
         for info in group["paths"].values():
             used.update(info["kinds"])
             used.update(info["target_types"])
@@ -1380,13 +1403,28 @@ def entity_properties(building):
 
 @_building_cache
 def property_context(building):
-    """Factor long routes at typed entities, retaining nested value paths and named references."""
+    """Factor long routes at typed entities, retaining nested value paths and 1:1 leaf references."""
     catalog = entity_properties(building)
-    # A named leaf carrying literals can serve as a reference record. For
-    # non-leaf entities expose their fields under their own class instead.
+    split = lambda p: re.split(r"/(?![^<]*>)", p)
+    # A named class with outgoing typed-IRI links is a non-leaf domain entity;
+    # expose its fields under its own class instead of lifting them into parents.
     linked = {cls for cls, group in catalog["classes"].items()
-              if any("iri" in info["kinds"] and info["target_types"]
-                     for path, info in group["paths"].items() if "/" not in path)}
+              if any(len(split(path)) == 1 and "iri" in info["kinds"] and info["target_types"]
+                     for path, info in group["paths"].items())}
+    pred_max = defaultdict(int)
+    target_in_preds = defaultdict(set)
+    for group in catalog["classes"].values():
+        for path, info in group["paths"].items():
+            if len(split(path)) == 1 and "iri" in info["kinds"] and info["target_types"]:
+                pred_max[path] = max(pred_max[path], info["max_values"])
+                for target in info["target_types"]:
+                    target_in_preds[target].add(path)
+
+    def is_leaf_record(step_pred, step_info):
+        targets = step_info["target_types"]
+        return (len(targets) == 1 and targets[0] not in linked
+                and pred_max[step_pred] == 1 and len(target_in_preds[targets[0]]) == 1)
+
     result = {}
     for cls, group in catalog["classes"].items():
         links, literals = {}, {}
@@ -1395,18 +1433,29 @@ def property_context(building):
             if path.endswith("/rdf:type"):
                 continue
             # A slash inside an absolute IRI is not a path separator.
-            parts = re.split(r"/(?![^<]*>)", path)
+            parts = split(path)
             via = [paths["/".join(parts[:i])] for i in range(1, len(parts))]
-            named = [step for step in via if "iri" in step["kinds"] and step["target_types"]]
+            named = [(parts[i - 1], via[i - 1]) for i in range(1, len(parts))
+                     if "iri" in via[i - 1]["kinds"] and via[i - 1]["target_types"]]
             if not named and ("iri" in info["kinds"] or "blank" in info["kinds"]):
-                links[path] = info["target_types"] or info["kinds"]
-            if "distinct_literals" in info and not any(
-                    linked.intersection(step["target_types"]) for step in named):
-                item = {k: info[k] for k in ("owners", "max_values", "distinct_literals", "kinds")}
-                if named:
-                    item["via"] = named[0]["target_types"]
-                literals[path] = item
-        result[cls] = {"instances": group["instances"], "links": links, "values": literals}
+                links[path] = {
+                    "targets": info["target_types"] or info["kinds"],
+                    "owners": info["owners"],
+                    "max_values": info["max_values"],
+                }
+            if "distinct_literals" in info:
+                if not named:
+                    literals[path] = {k: info[k] for k in ("owners", "max_values", "distinct_literals", "kinds")}
+                elif len(named) == 1 and named[0][1] is via[0] and is_leaf_record(*named[0]):
+                    item = {k: info[k] for k in ("owners", "max_values", "distinct_literals", "kinds")}
+                    item["via"] = named[0][1]["target_types"]
+                    literals[path] = item
+        entry = {"instances": group["instances"]}
+        if group.get("superclasses"):
+            entry["superclasses"] = group["superclasses"]
+        entry["links"] = links
+        entry["values"] = literals
+        result[cls] = entry
     return result
 
 
