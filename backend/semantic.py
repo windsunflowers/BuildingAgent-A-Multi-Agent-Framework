@@ -1178,6 +1178,16 @@ def path_based_rag_tool(building, endpoints, question, cutoff=8, max_paths=3):
                 nodes.add(s)
         return sorted(nodes, key=str)
 
+    # Question-guided graph path re-ranking. Count each matched unigram
+    # or bigram once, even when the same class occurs on adjacent edges.
+    question_weights = idx.vector(tokens(question or ""))
+
+    def relevance(triples):
+        terms = {p for _, p, _ in triples}
+        terms.update(idx.primary_class(n) or n for s, _, o in triples for n in (s, o))
+        matched = {w for term in terms for w in idx.docs.get(term, ()) if w in question_weights}
+        return math.fsum(question_weights[w] for w in matched)
+
     def abstract_edge(triple):
         s, p, o = triple
         sc = idx.primary_class(s)
@@ -1197,12 +1207,11 @@ def path_based_rag_tool(building, endpoints, question, cutoff=8, max_paths=3):
                          key=lambda p: (len(p), str(p[-1])))
         if not choices:
             return [], []
-        # Restrict diversity selection to shortest-length paths and round-robin across intermediate classes
-        # so one equipment type (e.g. AHU01 with 6 sensor subtypes) never crowds out VAV/Chiller templates.
+        # Keep the existing shortest-path pool, but rank before the context limits.
         min_len = len(choices[0])
         shortest = [p for p in choices if len(p) == min_len]
-        buckets = defaultdict(list)
-        overflow, seen_templates = [], set()
+        ranks = Counter()
+        candidates, overflow, seen_templates = [], [], set()
         for p in shortest:
             triples = [next(iter(idx.links[a][b].values()))["triple"] for a, b in zip(p, p[1:])]
             ex_edges = [idx.line(tr) for tr in triples]
@@ -1217,19 +1226,15 @@ def path_based_rag_tool(building, endpoints, question, cutoff=8, max_paths=3):
             if sig not in seen_templates:
                 seen_templates.add(sig)
                 mid = tuple(idx.fmt(idx.primary_class(n) or n) for n in p[1:-1]) if len(p) > 2 else sig
-                buckets[mid].append(entry)
+                # Resolve ties by the original round-robin order across intermediates.
+                candidates.append((-relevance(triples), ranks[mid], mid, entry))
+                ranks[mid] += 1
             elif len(overflow) < max_paths:
                 overflow.append(entry)
-        diverse, class_paths = [], []
-        keys = sorted(buckets)
-        while len(class_paths) < 6 and any(buckets[k] for k in keys):
-            for k in keys:
-                if buckets[k] and len(class_paths) < 6:
-                    entry = buckets[k].pop(0)
-                    class_paths.append(entry["class_edges"])
-                    if len(diverse) < max_paths:
-                        diverse.append(entry)
-        found = (diverse + overflow)[:max_paths]
+        candidates.sort(key=lambda item: item[:3])
+        ranked = [entry for _, _, _, entry in candidates[:6]]
+        class_paths = [entry["class_edges"] for entry in ranked]
+        found = (ranked + overflow)[:max_paths]
         return found, class_paths
 
     def residual_class(anchor_term, anchor_nodes):

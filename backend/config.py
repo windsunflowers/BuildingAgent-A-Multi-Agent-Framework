@@ -21,10 +21,10 @@ MODEL_CHOICES = (
 DEFAULT_CHAT = "deepseek-v4.1-flash"
 CHAT = os.getenv("CHAT_MODEL", DEFAULT_CHAT).strip() or DEFAULT_CHAT
 KEY = os.getenv("OPENLUX_API_KEY", "").strip()
-TIMEOUT = float(os.getenv("LLM_TIMEOUT", "60"))
+TIMEOUT = float(os.getenv("LLM_TIMEOUT", "180"))
 RETRIES = int(os.getenv("LLM_RETRIES", "2"))
-CONCURRENCY = int(os.getenv("LLM_CONCURRENCY", "5"))
-SPARQL_WORKERS = 5
+CONCURRENCY = int(os.getenv("LLM_CONCURRENCY", "3"))
+SPARQL_WORKERS = 3
 CORRECTIONS = int(os.getenv("SPARQL_RETRIES", "2"))
 SPARQL_TIMEOUT = float(os.getenv("SPARQL_TIMEOUT", "12"))
 if TIMEOUT <= 0 or CONCURRENCY < 1 or RETRIES < 0 or not 0 <= CORRECTIONS <= 4 or SPARQL_TIMEOUT <= 0:
